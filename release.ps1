@@ -14,8 +14,11 @@
     .\release.ps1 -Wait
     Waits for CI of the pushed commit, then publishes.
 .EXAMPLE
-    .\release.ps1 -DryRun -LocalPackage A:\Projects\laptop-heat-diag-transfer.zip
-    Builds and verifies everything, publishes nothing; also writes a transfer archive with defaults.local.json.
+    .\release.ps1 -Transfer A:\Projects\laptop-heat-diag-transfer.zip
+    Publishes nothing: downloads the latest release, verifies it and adds defaults.local.json, for a manual transfer.
+.EXAMPLE
+    .\release.ps1 -DryRun
+    Builds and verifies a release from HEAD, publishes nothing.
 .EXAMPLE
     .\release.ps1 -NewKey
     Creates the signing key (once) and puts its public half into update.ps1.
@@ -24,7 +27,8 @@ param(
     [switch]$NewKey,
     [switch]$Wait,                  # wait for CI of HEAD to finish instead of failing
     [string]$Notes,                 # release notes; default: commit subjects since the previous release
-    [string]$LocalPackage,          # also write a transfer archive: the release zip plus defaults.local.json
+    [string]$LocalPackage,          # with a real release: also write a transfer archive (the release zip plus defaults.local.json)
+    [string]$Transfer,              # only that, from the latest published release (nothing is built or published)
     [switch]$DryRun,                # build and verify, publish nothing (no CI / push checks)
     [string]$KeyPath = 'A:\Projects\.keys\heat-diag-update.key'
 )
@@ -36,6 +40,32 @@ $Entropy = [Text.Encoding]::UTF8.GetBytes('laptop-heat-diag/release-key/v1')
 Add-Type -AssemblyName System.Security, System.IO.Compression, System.IO.Compression.FileSystem
 
 function Invoke-Git { $o = & git -C $Root @args; if ($LASTEXITCODE -ne 0) { throw ('git {0} failed' -f ($args -join ' ')) }; $o }
+
+# The archive carried to a laptop by hand must be a published release byte for byte: its version.txt is what
+# the laptop compares later releases with. defaults.local.json (mail addresses) is added, never published.
+function Write-Transfer([string]$Zip, [string]$Path) {
+    $local = Join-Path $Root 'defaults.local.json'
+    Copy-Item -LiteralPath $Zip -Destination $Path -Force
+    if (Test-Path -LiteralPath $local) {
+        $z = [IO.Compression.ZipFile]::Open($Path, 'Update')
+        try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $local, $App + '/defaults.local.json', 'Optimal') } finally { $z.Dispose() }
+        "transfer archive: $Path (with defaults.local.json)"
+    } else { "transfer archive: $Path (no defaults.local.json next to release.ps1)" }
+}
+if ($Transfer) {
+    $dl = Join-Path ([IO.Path]::GetTempPath()) ('heat-diag-transfer-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $dl | Out-Null
+    try {
+        gh release download --repo $Repo --dir $dl --pattern 'update.json*' --pattern '*.zip' | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'gh release download failed' }
+        & (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'tests\verify-release.ps1') -Dir $dl | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'the latest release does not verify' }
+        $zip = @(Get-ChildItem -LiteralPath $dl -Filter '*.zip')[0]
+        Write-Transfer $zip.FullName $Transfer
+    } finally { Remove-Item -LiteralPath $dl -Recurse -Force -ErrorAction SilentlyContinue }
+    exit 0
+}
+if ($LocalPackage -and $DryRun) { throw 'a dry run has no published version to carry: use -Transfer after a release' }
 
 # ------------------------------------------------------------------ key
 if ($NewKey) {
@@ -122,16 +152,6 @@ $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'tests\verify-release.ps1') -Dir $assets | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'the built release does not verify with the key in update.ps1' }
 
-if ($LocalPackage) {
-    $local = Join-Path $Root 'defaults.local.json'
-    Copy-Item -LiteralPath $zipPath -Destination $LocalPackage -Force
-    if (Test-Path -LiteralPath $local) {
-        $z = [IO.Compression.ZipFile]::Open($LocalPackage, 'Update')
-        try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $local, $App + '/defaults.local.json', 'Optimal') } finally { $z.Dispose() }
-        "transfer archive: $LocalPackage (with defaults.local.json)"
-    } else { "transfer archive: $LocalPackage (no defaults.local.json next to release.ps1)" }
-}
-
 if ($DryRun) { "dry run: nothing published; files in $assets"; exit 0 }
 
 # ------------------------------------------------------------------ publish
@@ -156,3 +176,4 @@ for ($i = 0; $i -lt 12 -and -not $seen; $i++) {
 }
 if (-not $seen) { throw 'GitHub does not serve the new release as latest yet: check it in a minute' }
 "published: https://github.com/$Repo/releases/tag/v$Ver (latest verifies, laptops pick it up within updateHours)"
+if ($LocalPackage) { Write-Transfer $zipPath $LocalPackage }
