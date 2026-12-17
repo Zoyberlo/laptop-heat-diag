@@ -612,7 +612,7 @@ namespace HeatDiag
             for (int i = 0; names != null && i < names.Length && i < values.Length; i++)
             {
                 double v = values[i];
-                if (double.IsNaN(v) || v <= 0) continue;
+                if (double.IsNaN(v) || v <= 0 || v > 1000) continue;   // > 1000 %: a counter glitch, not real load
                 string n = names[i];
                 int a = n.IndexOf("_luid_", StringComparison.Ordinal), b = n.IndexOf("_phys_", StringComparison.Ordinal), c = n.IndexOf("_eng_", StringComparison.Ordinal);
                 if (!n.StartsWith("pid_", StringComparison.Ordinal) || a < 0 || b < a || c < b) continue;

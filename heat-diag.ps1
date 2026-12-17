@@ -1146,7 +1146,8 @@ function Measure-Gpu($Names, $Values) {
     $eng = @{}; $byPid = @{}
     for ($i = 0; $i -lt $Names.Count; $i++) {
         $v = [double]$Values[$i]
-        if ([double]::IsNaN($v) -or $v -le 0) { continue }
+        # > 1000 %: a counter glitch (Windows sometimes returns values like 3e12), not real load
+        if ([double]::IsNaN($v) -or $v -le 0 -or $v -gt 1000) { continue }
         if ($Names[$i] -match '^pid_(\d+)_luid_(.+?)_phys_(\d+)_eng_(\d+)_engtype_(.*)$') {
             $k = '{0}|{1}|{2}|{3}' -f $Matches[2], $Matches[3], $Matches[4], $Matches[5]
             $eng[$k] = [double]$eng[$k] + $v
@@ -1154,7 +1155,7 @@ function Measure-Gpu($Names, $Values) {
         }
     }
     $r = @{ Max = 0.0; Engine = ''; TopPid = $null; TopPidPct = 0.0 }
-    foreach ($k in $eng.Keys) { if ($eng[$k] -gt $r.Max) { $r.Max = [math]::Min(100, $eng[$k]); $r.Engine = ($k -split '\|')[3] } }
+    foreach ($k in $eng.Keys) { if ($eng[$k] -gt $r.Max) { $r.Max = [math]::Min(100.0, [double]$eng[$k]); $r.Engine = ($k -split '\|')[3] } }
     foreach ($k in $byPid.Keys) { if ($byPid[$k] -gt $r.TopPidPct) { $r.TopPidPct = $byPid[$k]; $r.TopPid = [int]$k } }
     $r
 }

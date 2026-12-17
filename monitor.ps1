@@ -300,12 +300,13 @@ function Get-GpuPct($s) {
     $eng = @{}
     for ($i = 0; $i -lt $s.Names.Length; $i++) {
         $v = $s.Values[$i]
-        if ([double]::IsNaN($v) -or $v -le 0) { continue }
+        # > 1000 %: a counter glitch (Windows sometimes returns values like 3e12), not real load
+        if ([double]::IsNaN($v) -or $v -le 0 -or $v -gt 1000) { continue }
         if ($s.Names[$i] -match '_luid_(.+?)_phys_(\d+)_eng_(\d+)_') { $k = $Matches[1] + $Matches[2] + $Matches[3]; $eng[$k] = [double]$eng[$k] + $v }
     }
     $max = 0.0
     foreach ($v in $eng.Values) { if ($v -gt $max) { $max = $v } }
-    [math]::Min(100, $max)
+    [math]::Min(100.0, [double]$max)   # 100.0: with an int 100 PowerShell picks Min(int, int) and throws on a huge value
 }
 
 # For a busy script host or service host: which script / services it runs and who started it, so the report can say
