@@ -63,12 +63,15 @@ if (-not $DryRun) {
     if ($branch -ne 'main') { throw "releases are made from main, not $branch" }
     Invoke-Git fetch origin main --quiet | Out-Null
     if ((Invoke-Git rev-parse origin/main).Trim() -ne $head) { throw 'HEAD is not what GitHub has on main: push first (CI must run on this commit)' }
-    $run = @(gh run list --repo $Repo --commit $head --workflow ci.yml --json databaseId,status,conclusion --limit 1 | ConvertFrom-Json)
+    # (PowerShell 5.1: ConvertFrom-Json passes a JSON array on as one object, so assign before @())
+    function Get-CiRun { $j = gh run list --repo $Repo --commit $head --workflow ci.yml --json databaseId,status,conclusion --limit 1 | ConvertFrom-Json; @($j) }
+    $run = Get-CiRun
+    for ($i = 0; $i -lt 12 -and -not $run.Count -and $Wait; $i++) { Start-Sleep -Seconds 5; $run = Get-CiRun }   # a fresh push takes a moment to show up
     if (-not $run.Count) { throw 'no CI run for this commit yet: wait a moment after the push, or use -Wait' }
     if ($run[0].status -ne 'completed') {
         if (-not $Wait) { throw 'CI is still running for this commit: run again with -Wait' }
-        gh run watch $run[0].databaseId --repo $Repo --exit-status | Out-Host
-        $run = @(gh run list --repo $Repo --commit $head --workflow ci.yml --json databaseId,status,conclusion --limit 1 | ConvertFrom-Json)
+        gh run watch $run[0].databaseId --repo $Repo --exit-status --interval 20 | Out-Host
+        $run = Get-CiRun
     }
     if ($run[0].conclusion -ne 'success') { throw ('CI for this commit ended with "{0}": fix it before releasing' -f $run[0].conclusion) }
     "CI passed for $($head.Substring(0, 7))"
