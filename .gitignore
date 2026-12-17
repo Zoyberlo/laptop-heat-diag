@@ -1,0 +1,5 @@
+# user data and local-only files
+reports/
+defaults.local.json
+# written by release.ps1 into each release
+version.txt

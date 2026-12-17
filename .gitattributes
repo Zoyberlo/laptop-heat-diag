@@ -1,0 +1,12 @@
+# Files are stored and archived byte for byte: no line-ending conversion (UTF-8 BOMs and CRLF stay as they are).
+* -text
+*.exe binary
+*.dll binary
+*.gz binary
+
+# Not part of a release zip (git archive)
+.github export-ignore
+tests export-ignore
+release.ps1 export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore
