@@ -271,14 +271,22 @@ function Invoke-HdUpdate {
         ([IO.Path]::GetFullPath($ProgramDir).TrimEnd('\') -ne [IO.Path]::GetFullPath($Dest).TrimEnd('\'))) {
         $targets.Add([pscustomobject]@{ kind = 'program'; dest = $ProgramDir; backup = (Join-Path $Stage 'prev-program') })
     }
+    # The running program's own copy must update; the program folder is a bonus (it may be read-only or busy).
     $placed = New-Object Collections.Generic.List[object]
-    try {
-        foreach ($t in $targets) { Install-HdFiles $new (Get-HdMap $t.kind $new) $t.dest $t.backup; $placed.Add($t) }
-    } catch {
-        foreach ($t in $placed) { Restore-HdFiles $t.dest $t.backup }
-        Add-HdHistory $Stage 'failed' $cur $ver $_.Exception.Message
-        throw
+    foreach ($t in $targets) {
+        try { Install-HdFiles $new (Get-HdMap $t.kind $new) $t.dest $t.backup; $placed.Add($t) }
+        catch {
+            $m = $_.Exception.Message
+            if ($t.kind -eq $Kind) {
+                foreach ($x in $placed) { Restore-HdFiles $x.dest $x.backup }
+                Add-HdHistory $Stage 'failed' $cur $ver $m
+                throw
+            }
+            Add-HdHistory $Stage 'failed' $cur $ver ('program folder left as it was: ' + $m)
+            & $Log ('update: program folder left as it was: ' + $m)
+        }
     }
+    $targets = $placed
 
     $cmd = ''
     try { $cmd = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -Property CommandLine -ErrorAction Stop).CommandLine } catch { }

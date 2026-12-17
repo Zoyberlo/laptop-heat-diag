@@ -128,6 +128,15 @@ try {
     Check 'sensor copy uses the Program Files layout' ($r -eq $true -and (Read-Text (Join-Path $Sens 'lhm\LibreHardwareMonitorLib.dll')) -eq 'dll 4.0' -and
         (Test-Path (Join-Path $Sens 'PawnIO-LICENSE.txt')) -and (Read-Text (Join-Path $Sens 'sensors.ps1')) -eq 'sensors 4.0' -and
         -not (Test-Path (Join-Path $Sens 'monitor.ps1')) -and -not (Test-Path (Join-Path $Sens 'ui.ps1')) -and (Get-HdVersion $Sens) -eq '4.0')
+
+    # 7. a busy program folder does not hold back the monitor's own update
+    New-Release '5.0' (Get-Files '5.0')
+    $lock = [IO.File]::Open((Join-Path $Prog 'ui.ps1'), 'Open', 'ReadWrite', 'None')
+    try { $r = Invoke-HdUpdate -Kind monitor -Dest $App -Stage $Stage -ProgramDir $Prog -NoHelper } finally { $lock.Dispose() }
+    Check 'locked program folder: monitor copy still updates' ($r -eq $true -and (Get-HdVersion $App) -eq '5.0' -and (Read-Text (Join-Path $App 'monitor.ps1')) -eq 'monitor 5.0')
+    Check 'locked program folder is left whole at the old version' ((Read-Text (Join-Path $Prog 'ui.ps1')) -eq 'ui 2.1' -and (Get-HdVersion $Prog) -eq '2.1' -and (Read-Text (Join-Path $Prog 'run.cmd')) -eq 'run 2.1')
+    $pj = [IO.File]::ReadAllText((Join-Path $Stage 'pending.json')) | ConvertFrom-Json
+    Check 'pending lists only the updated copy' (@($pj.targets).Count -eq 1 -and @($pj.targets)[0].kind -eq 'monitor')
 } finally {
     Remove-Item -LiteralPath $T -Recurse -Force -ErrorAction SilentlyContinue
 }
