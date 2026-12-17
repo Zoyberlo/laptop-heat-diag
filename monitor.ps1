@@ -717,7 +717,8 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         }
     }
     $whea = Get-Ev @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $From; EndTime = $To } 200
-    $appEv = Get-Ev @{ LogName = 'Application'; Id = 1000, 1002; StartTime = $From; EndTime = $To } 500
+    # Only the real crash/hang records: ".NET Runtime" also logs id 1000 (Windows' own multi-line telemetry).
+    $appEv = Get-Ev @{ LogName = 'Application'; ProviderName = 'Application Error', 'Application Hang'; Id = 1000, 1002; StartTime = $From; EndTime = $To } 500
     $wer = @(Get-Ev @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001; StartTime = $From; EndTime = $To } 300 |
         Where-Object { $_.Properties.Count -gt 5 -and [string]$_.Properties[2].Value -eq 'LiveKernelEvent' })
     # Windows Error Reporting re-sends a queued report (same dump file) many times a day until the upload works:
@@ -1080,7 +1081,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('ПОДІЇ WINDOWS')
         foreach ($x in @($evList | Select-Object -Last 40)) {
             $msg = ([string]$x.Message -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-            if ($x.Id -in 1000, 1002 -and $x.Properties.Count) { $msg = '{0}: {1}' -f $(if ($x.Id -eq 1002) { 'не відповідала' } else { 'аварійно закрилась' }), $x.Properties[0].Value }
+            if ($x.Id -in 1000, 1002 -and $x.Properties.Count) { $msg = '{0}: {1}' -f $(if ($x.Id -eq 1002) { 'не відповідала' } else { 'аварійно закрилась' }), (([string]$x.Properties[0].Value -replace '\s+', ' ').Trim()) }
             if ($x.Id -eq 1001 -and $x.Properties.Count -gt 15 -and [string]$x.Properties[2].Value -eq 'LiveKernelEvent') {
                 $dmp = [regex]::Match([string]$x.Properties[15].Value, '-(\d{8}-\d{4})\.dmp')
                 $msg = 'LiveKernelEvent {0}: драйвер не відповідав, Windows його перезапустила{1}' -f $x.Properties[5].Value, $(if ($dmp.Success) { ' (дамп ' + [datetime]::ParseExact($dmp.Groups[1].Value, 'yyyyMMdd-HHmm', $Inv).ToString('dd.MM HH:mm', $Inv) + ')' } else { '' })

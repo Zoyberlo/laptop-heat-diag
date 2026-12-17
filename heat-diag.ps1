@@ -543,7 +543,9 @@ function Get-Events([hashtable]$Filter, [int]$Max = 2000) {
 $EvKpp     = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; StartTime = $Since })
 $EvWhea    = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $Since })
 $EvSys     = @(Get-Events @{ LogName = 'System'; Id = 41, 6008, 1074, 1001, 4101, 129, 153, 7, 51, 2004, 12, 13; StartTime = $Since } 3000)
-$EvApp     = @(Get-Events @{ LogName = 'Application'; Id = 1000, 1002; StartTime = $Since })
+# Only the real crash/hang records: other providers use the same ids for unrelated text (".NET Runtime" 1000 is
+# Windows' own telemetry, several lines long).
+$EvApp     = @(Get-Events @{ LogName = 'Application'; ProviderName = 'Application Error', 'Application Hang'; Id = 1000, 1002; StartTime = $Since })
 $EvWer     = @(Get-Events @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001; StartTime = $Since } 500)
 $EvThermal = @(Get-Events @{ LogName = 'Microsoft-Windows-Kernel-Power/Thermal-Operational'; StartTime = $Since })
 $EvPerf    = @(Get-Events @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; StartTime = $Since } 500)
@@ -1740,8 +1742,15 @@ $tdr     = @($EvSys | Where-Object { $_.Id -eq 4101 })
 $stor    = @($EvSys | Where-Object { $_.Id -in 7, 51, 129, 153 -and $_.ProviderName -match 'disk|stor|nvme|iaStor|ahci|Ntfs' })
 $lowmem  = @($EvSys | Where-Object { $_.Id -eq 2004 })
 $boots   = @($EvSys | Where-Object { $_.Id -eq 12 -and $_.ProviderName -eq 'Microsoft-Windows-Kernel-General' })
-$hangs   = @($EvApp | Where-Object { $_.Id -eq 1002 })
-$crashes = @($EvApp | Where-Object { $_.Id -eq 1000 })
+$hangs   = @($EvApp | Where-Object { $_.Id -eq 1002 -and $_.ProviderName -eq 'Application Hang' })
+$crashes = @($EvApp | Where-Object { $_.Id -eq 1000 -and $_.ProviderName -eq 'Application Error' })
+# Program name of a crash/hang record (Properties[0]), on one line and short enough for the summary.
+function Get-AppEvName($E) {
+    $n = ([string]$E.Properties[0].Value -replace '\s+', ' ').Trim()
+    if (-not $n) { $n = '?' }
+    if ($n.Length -gt 40) { $n = $n.Substring(0, 39) + '…' }
+    $n
+}
 # Windows Error Reporting re-sends a queued report (same Report Id, same dump file) many times a day until the upload
 # works, so the raw event count means nothing: count each report once and date it by its dump (NAME-yyyyMMdd-HHmm.dmp).
 function Get-LiveKernelReports($Events) {
@@ -1768,8 +1777,8 @@ $liveKeAll  = @(Get-LiveKernelReports $EvWer)
 $liveKe     = @($liveKeAll | Where-Object { $_.When -ge $Since })
 $liveKeOld  = @($liveKeAll | Where-Object { $_.When -lt $Since })
 $liveKeSent = @($EvWer | Where-Object { $_.Properties -and $_.Properties.Count -gt 2 -and [string]$_.Properties[2].Value -eq 'LiveKernelEvent' }).Count
-$hangTop = ($hangs | Group-Object { [string]$_.Properties[0].Value } | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', '
-$crashTop = ($crashes | Group-Object { [string]$_.Properties[0].Value } | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', '
+$hangTop = ($hangs | Group-Object { Get-AppEvName $_ } | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', '
+$crashTop = ($crashes | Group-Object { Get-AppEvName $_ } | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', '
 $thermTop = ($EvThermal | Group-Object Id | Sort-Object Count -Descending | ForEach-Object { 'id {0} x{1}' -f $_.Name, $_.Count }) -join ', '
 
 # Load while the user was active vs. while nobody touched the laptop.
