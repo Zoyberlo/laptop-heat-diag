@@ -154,6 +154,20 @@ namespace HeatDiag
         [DllImport("powrprof.dll")]
         private static extern uint PowerGetEffectiveOverlayScheme(out Guid scheme);
 
+        [DllImport("powrprof.dll")]
+        private static extern uint CallNtPowerInformation(int level, IntPtr inBuf, uint inLen, out uint outBuf, uint outLen);
+
+        // What programs ask of the power manager (SystemExecutionState): 1 system required, 2 display required
+        // (a video or a presentation keeps the screen on), 0x40 away mode. -1 when Windows does not say.
+        public static long ExecutionState()
+        {
+            uint s;
+            try { if (CallNtPowerInformation(16, IntPtr.Zero, 0, out s, 4) != 0) return -1; }
+            catch (EntryPointNotFoundException) { return -1; }
+            catch (DllNotFoundException) { return -1; }
+            return s;
+        }
+
         // Windows 11 power mode from Settings > Power: efficiency / balanced / performance.
         public static string PowerMode()
         {

@@ -82,12 +82,14 @@ try {
     Check 'bad version is not retried' ((Invoke-HdUpdate -Kind monitor -Dest $App -Stage $Stage -ProgramDir $Prog -NoHelper) -eq $false -and (Get-HdVersion $App) -eq '1.0')
 
     # 2. 2.1 installs and the new version confirms
-    New-Release '2.1' (Get-Files '2.1')
+    $v21 = Get-Files '2.1'; $v21['lib\shared.ps1'] = 'lib 2.1'
+    New-Release '2.1' $v21
     $r = Invoke-HdUpdate -Kind monitor -Dest $App -Stage $Stage -ProgramDir $Prog -NoHelper
     Confirm-HdUpdate $App $Stage
     $code = Invoke-Helper $Stage 20
     Check 'confirmed update is kept (exit 0)' ($r -eq $true -and $code -eq 0 -and (Get-HdVersion $App) -eq '2.1' -and (Read-Text (Join-Path $Prog 'ui.ps1')) -eq 'ui 2.1') "exit $code"
     Check 'pending cleared, history ok' (-not (Test-Path (Join-Path $Stage 'pending.json')) -and (Get-History $Stage)[-1] -eq 'ok')
+    Check 'files under lib\ reach the monitor copy' ((Read-Text (Join-Path $App 'lib\shared.ps1')) -eq 'lib 2.1')
 
     # 3. same or older version: nothing to do
     Check 'same version is not reinstalled' ((Invoke-HdUpdate -Kind monitor -Dest $App -Stage $Stage -ProgramDir $Prog -NoHelper) -eq $false)

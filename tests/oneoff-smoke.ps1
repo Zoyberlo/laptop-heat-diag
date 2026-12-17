@@ -4,12 +4,17 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('hd-oneoff-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'profile\HeatDiagMonitor\data'), (Join-Path $tmp 'out') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'profile\HeatDiagMonitor\data'), (Join-Path $tmp 'profile\AppData\Local'), (Join-Path $tmp 'profile\AppData\Roaming'), (Join-Path $tmp 'out') | Out-Null
 try {
     $psi = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe')
     $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -NoElevate -NoPause -Minutes 0.3 -NoStress -NoScan -SkipEnergy -OutDir "{1}"' -f (Join-Path $root 'heat-diag.ps1'), (Join-Path $tmp 'out')
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['USERPROFILE'] = Join-Path $tmp 'profile'
+    # with a made-up profile Windows cannot resolve LocalAppData: PowerShell would then put its module cache into the
+    # current folder (the repository)
+    $psi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $tmp 'profile\AppData\Local'
+    $psi.EnvironmentVariables['APPDATA'] = Join-Path $tmp 'profile\AppData\Roaming'
+    $psi.WorkingDirectory = $tmp
     $p = [Diagnostics.Process]::Start($psi)
     $errTask = $p.StandardError.ReadToEndAsync()
     $out = $p.StandardOutput.ReadToEnd()
@@ -27,6 +32,12 @@ try {
     }
     $phases = @(Get-ChildItem -LiteralPath (Join-Path $tmp 'profile\HeatDiagMonitor\data') -Filter 'oneoff-*.csv' -ErrorAction SilentlyContinue)
     if (-not $phases.Count) { $fail += 'the one-off phases were not recorded' }
+    # the "running" marker for the monitor: the planned end first, then the real end, which is already past
+    $act = @(Import-Csv -LiteralPath (Join-Path $tmp 'profile\HeatDiagMonitor\data\oneoff-active.csv') -ErrorAction SilentlyContinue)
+    if ($act.Count -ne 2 -or $act[0].Run -ne $act[1].Run -or [string]::CompareOrdinal([string]$act[1].End, (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) -gt 0 -or
+        [string]::CompareOrdinal([string]$act[0].End, [string]$act[1].End) -le 0) { $fail += 'oneoff-active.csv: expected a planned and a real end' }
+    $n1006 = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Partition/Diagnostic'; Id = 1006; StartTime = (Get-Date).AddDays(-60) } -MaxEvents 1 -ErrorAction SilentlyContinue).Count
+    if ($n1006 -and -not (Test-Path -LiteralPath (Join-Path $sum[0].DirectoryName 'disks_history.csv'))) { $fail += 'no disks_history.csv' }
     if ($fail.Count) { $fail | ForEach-Object { Write-Host ('FAIL ' + $_) }; exit 1 }
     'one-off smoke test passed'
 } finally {

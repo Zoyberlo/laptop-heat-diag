@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # Shared by ui.ps1 and monitor.ps1 (dot-sourced): monitor settings, the Gmail app password
 # (encrypted with DPAPI for the current Windows user: only this user on this PC can read it)
 # and sending a letter with attachments over SMTP.
@@ -21,6 +21,8 @@ function Get-MonitorDefaults {
         autoUpdate  = $true     # update.ps1: signed releases from GitHub
         updateHours = 6
         programDir  = ''        # the unpacked program folder (run.cmd, ui.ps1): updated together with the monitor
+        alerts      = $true     # urgent letters at once: unexpected shutdown, CPU 95+ °C, fan stopped while hot, full freeze
+        weeklyTest  = $true     # a 3-minute cooling test once a week while nobody uses the laptop
     }
     $local = Join-Path $MailerDir 'defaults.local.json'
     if (Test-Path -LiteralPath $local) {
@@ -255,4 +257,223 @@ function Test-SendPaths {
     $r.Detail = (($probes | ForEach-Object { '{0}:{1} {2}' -f $_.Host, $_.Port, $_.Why }) -join '; ') + ('; {0} ms' -f $ms)
     $r.ElapsedMs = $ms
     [pscustomobject]$r
+}
+
+# ------------------------------------------------------------------ shared: Windows events (monitor.ps1 and heat-diag.ps1)
+# Kept in this file because every installed copy of the monitor already has it (update.ps1 copies a fixed list).
+
+# Named fields of an event (<Data Name="...">): decoding must not depend on the field order of a Windows build.
+function Get-EventFields($Event) {
+    $h = @{}
+    try {
+        $x = [xml]$Event.ToXml()
+        foreach ($d in @($x.Event.EventData.Data)) {
+            if ($d -is [Xml.XmlElement] -and $d.GetAttribute('Name')) { $h[$d.GetAttribute('Name')] = $d.InnerText }
+        }
+    } catch { }
+    $h
+}
+
+# Event 6008 "the previous system shutdown at 8:52:51 on 17.12.2026 was unexpected": the time the previous session
+# ended. Its binary data starts with that moment as a local SYSTEMTIME; the text fields are localized (and carry
+# invisible direction marks), so they are only the fallback.
+function Get-6008Time($Event) {
+    foreach ($p in @($Event.Properties)) {
+        $b = $p.Value
+        if ($b -is [byte[]] -and $b.Length -ge 16) {
+            try {
+                return New-Object DateTime ([BitConverter]::ToUInt16($b, 0)), ([BitConverter]::ToUInt16($b, 2)), ([BitConverter]::ToUInt16($b, 6)),
+                    ([BitConverter]::ToUInt16($b, 8)), ([BitConverter]::ToUInt16($b, 10)), ([BitConverter]::ToUInt16($b, 12))
+            } catch { }
+        }
+    }
+    $pr = @($Event.Properties)
+    if ($pr.Count -ge 2) {
+        $s = (([string]$pr[1].Value + ' ' + [string]$pr[0].Value) -replace '[\u200E\u200F\u202A-\u202E]', '').Trim()
+        $t = [datetime]::MinValue
+        foreach ($c in [Globalization.CultureInfo]::CurrentCulture, [Globalization.CultureInfo]::InvariantCulture) {
+            if ([datetime]::TryParse($s, $c, [Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$t)) { return $t }
+        }
+    }
+    $null
+}
+
+$BugcheckNames = @{
+    0x0A = 'IRQL_NOT_LESS_OR_EQUAL'; 0x19 = 'BAD_POOL_HEADER'; 0x1A = 'MEMORY_MANAGEMENT'; 0x1E = 'KMODE_EXCEPTION_NOT_HANDLED'
+    0x3B = 'SYSTEM_SERVICE_EXCEPTION'; 0x50 = 'PAGE_FAULT_IN_NONPAGED_AREA'; 0x77 = 'KERNEL_STACK_INPAGE_ERROR'; 0x7A = 'KERNEL_DATA_INPAGE_ERROR'
+    0x7E = 'SYSTEM_THREAD_EXCEPTION_NOT_HANDLED'; 0x9F = 'DRIVER_POWER_STATE_FAILURE'; 0xA0 = 'INTERNAL_POWER_ERROR'; 0xC2 = 'BAD_POOL_CALLER'
+    0xD1 = 'DRIVER_IRQL_NOT_LESS_OR_EQUAL'; 0xEF = 'CRITICAL_PROCESS_DIED'; 0xF4 = 'CRITICAL_OBJECT_TERMINATION'; 0x101 = 'CLOCK_WATCHDOG_TIMEOUT'
+    0x109 = 'CRITICAL_STRUCTURE_CORRUPTION'; 0x116 = 'VIDEO_TDR_FAILURE'; 0x117 = 'VIDEO_TDR_TIMEOUT_DETECTED'; 0x119 = 'VIDEO_SCHEDULER_INTERNAL_ERROR'
+    0x124 = 'WHEA_UNCORRECTABLE_ERROR'; 0x133 = 'DPC_WATCHDOG_VIOLATION'; 0x139 = 'KERNEL_SECURITY_CHECK_FAILURE'; 0x154 = 'UNEXPECTED_STORE_EXCEPTION'
+    0x1D3 = 'DRIVER_PNP_WATCHDOG'
+}
+$BugcheckHints = @{
+    0x124 = 'апаратна помилка: процесор, памʼять, живлення або перегрів'; 0x101 = 'ядро процесора перестало відповідати'
+    0x116 = 'відеодрайвер'; 0x117 = 'відеодрайвер'; 0x119 = 'відеодрайвер'; 0x7A = 'диск не віддав дані'; 0x77 = 'диск не віддав дані'
+    0x9F = 'драйвер під час сну чи пробудження'; 0xA0 = 'керування живленням'; 0x133 = 'драйвер завис'; 0x1A = 'памʼять або драйвер'
+    0x50 = 'памʼять або драйвер'; 0xEF = 'системний процес завершився'; 0x154 = 'памʼять або диск'
+}
+
+# Kernel-Power 41 ("rebooted without cleanly shutting down") in plain words, with the end time of the previous
+# session from the 6008 event written at the same boot.
+function Get-ShutdownInfo($Ev41, $Events6008) {
+    $f = Get-EventFields $Ev41
+    $num = { param($k) $v = 0L; if ($f.ContainsKey($k) -and [long]::TryParse(([string]$f[$k]).Trim(), [ref]$v)) { $v } else { 0L } }
+    $yes = { param($k) ([string]$f[$k]).Trim() -eq 'true' }
+    $boot = [datetime]$Ev41.TimeCreated
+    $last = $null
+    foreach ($e in @($Events6008 | Where-Object { $_ -and $_.TimeCreated -ge $boot.AddMinutes(-2) -and $_.TimeCreated -le $boot.AddMinutes(20) } | Sort-Object TimeCreated)) {
+        $last = Get-6008Time $e
+        if ($last) { break }
+    }
+    $bc = & $num 'BugcheckCode'
+    $pbt = & $num 'PowerButtonTimestamp'
+    $pbAt = $null
+    if ($pbt -gt 116444736000000000 -and $pbt -lt 3e18) { try { $pbAt = [DateTime]::FromFileTime($pbt) } catch { } }
+    $info = [pscustomobject]@{
+        Boot = $boot; LastAlive = $last; Bugcheck = [int]$bc; BugcheckName = [string]$BugcheckNames[[int]$bc]
+        PowerButton = ($pbt -ne 0); PowerButtonAt = $pbAt; LongPress = (& $yes 'LongPowerButtonPressDetected')
+        SleepState = [int](& $num 'SleepInProgress'); Standby = (& $yes 'ConnectedStandbyInProgress'); Whea = [int](& $num 'WHEABootErrorCount')
+        Fields = $f.Count; Text = ''
+    }
+    $parts = New-Object Collections.Generic.List[string]
+    if ($info.Bugcheck -ne 0) {
+        $hint = $BugcheckHints[$info.Bugcheck]
+        $parts.Add(('був синій екран: код 0x{0:X}{1}{2}' -f $info.Bugcheck, $(if ($info.BugcheckName) { ' ' + $info.BugcheckName } else { '' }), $(if ($hint) { ' (' + $hint + ')' } else { '' })))
+    } else { $parts.Add('синього екрана не було') }
+    if ($info.LongPress) { $parts.Add('кнопку живлення тримали довго, тобто ноутбук вимкнули примусово') }
+    elseif ($info.PowerButton) { $parts.Add(('перед цим натискали кнопку живлення{0}' -f $(if ($pbAt) { ' (' + $pbAt.ToString('HH:mm:ss') + ')' } else { '' }))) }
+    else { $parts.Add('натискання кнопки живлення Windows не зафіксувала') }
+    if ($info.SleepState -gt 0) { $parts.Add(('це сталося під час переходу в сон (S{0})' -f $info.SleepState)) }
+    elseif ($info.Standby) { $parts.Add('це сталося в сучасному режимі очікування') }
+    else { $parts.Add('не під час переходу в сон') }
+    if ($info.Whea -gt 0) { $parts.Add(('під час запуску Windows побачила апаратні помилки (WHEA): {0}' -f $info.Whea)) }
+    $when = if ($last) {
+        $gap = $boot - $last
+        $gapText = if ($gap.TotalMinutes -ge 1) { if ($gap.TotalHours -ge 1) { '{0} год {1} хв' -f [math]::Floor($gap.TotalHours), $gap.Minutes } else { '{0} хв' -f [math]::Round($gap.TotalMinutes) } } else { 'одразу' }
+        'Попередній сеанс обірвався {0} о {1}; знову ввімкнули о {2} ({3} потому)' -f $last.ToString('dd.MM'), $last.ToString('HH:mm:ss'), $boot.ToString('HH:mm'), $gapText
+    } else { 'Запуск о {0} після аварійного вимкнення; коли саме обірвався попередній сеанс, Windows не записала' -f $boot.ToString('dd.MM HH:mm') }
+    $likely = if ($info.Bugcheck -ne 0) { '' }
+        elseif ($info.LongPress -or $info.PowerButton) { ' Найімовірніше, ноутбук завис і його вимкнули кнопкою.' }
+        elseif ($info.SleepState -gt 0 -or $info.Standby) { ' Так буває, коли драйвер не дає ноутбуку заснути чи прокинутись.' }
+        else { ' Так буває, коли ноутбук зависає й його вимикають довгим натисканням кнопки (Windows цього часто не бачить), коли раптово зникає живлення (розряджена батарея) або коли спрацьовує аварійний захист від перегріву.' }
+    if (-not $f.Count) { $parts.Clear(); $parts.Add('подробиць подія не містить') }
+    $info.Text = $when + ': ' + ($parts -join ', ') + '.' + $likely
+    $info
+}
+
+function Get-BusName([int]$Bus) {
+    switch ($Bus) { 1 { 'SCSI' } 3 { 'ATA' } 7 { 'USB' } 8 { 'RAID' } 10 { 'SAS' } 11 { 'SATA' } 12 { 'SD' } 13 { 'MMC' } 15 { 'віртуальний' } 17 { 'NVMe' } default { 'шина ' + $Bus } }
+}
+
+# Physical disks now: number (\Device\HarddiskN), model, bus, SSD/HDD, size.
+function Get-DiskInventory {
+    $out = New-Object Collections.Generic.List[object]
+    try {
+        foreach ($d in @(Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_PhysicalDisk -ErrorAction Stop)) {
+            $media = switch ([int]$d.MediaType) { 3 { 'HDD' } 4 { 'SSD' } default { '' } }
+            $num = -1; if (-not [int]::TryParse([string]$d.DeviceId, [ref]$num)) { continue }
+            $out.Add([pscustomobject]@{ Number = $num; Model = ([string]$d.FriendlyName).Trim(); Bus = (Get-BusName ([int]$d.BusType)); Media = $media; SizeGB = [math]::Round([double]$d.Size / 1GB); Last = $null; Gone = $false })
+        }
+    } catch { }
+    if (-not $out.Count) {
+        try {
+            foreach ($d in @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop)) {
+                $bus = if ([string]$d.InterfaceType -eq 'USB' -or [string]$d.PNPDeviceID -like 'USBSTOR*') { 'USB' } elseif ([string]$d.PNPDeviceID -match 'NVME') { 'NVMe' } else { [string]$d.InterfaceType }
+                $out.Add([pscustomobject]@{ Number = [int]$d.Index; Model = ([string]$d.Model).Trim(); Bus = $bus; Media = ''; SizeGB = [math]::Round([double]$d.Size / 1GB); Last = $null; Gone = $false })
+            }
+        } catch { }
+    }
+    , $out.ToArray()
+}
+
+# Disks Windows saw arrive or leave (Partition/Diagnostic 1006, readable without admin rights): which model had
+# which number at a given moment, also for a USB stick pulled out long ago and while the monitor was not running.
+function Get-DiskHistory([datetime]$Since) {
+    $out = New-Object Collections.Generic.List[object]
+    try {
+        foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Partition/Diagnostic'; Id = 1006; StartTime = $Since } -MaxEvents 500 -ErrorAction Stop)) {
+            $h = Get-EventFields $e
+            $num = -1; if (-not [int]::TryParse([string]$h.DiskNumber, [ref]$num)) { continue }
+            $mf = ([string]$h.Manufacturer).Trim(); $mo = ([string]$h.Model).Trim()
+            if ($mf -eq 'NULL') { $mf = '' }
+            $model = if ($mf -and $mo -notlike "$mf*") { "$mf $mo" } elseif ($mo) { $mo } else { $mf }
+            if (-not $model) { continue }
+            $cap = 0.0; [void][double]::TryParse([string]$h.Capacity, [ref]$cap)
+            $bus = 0; [void][int]::TryParse([string]$h.BusType, [ref]$bus)
+            $media = switch ([string]$h.IncursSeekPenalty) { 'true' { 'HDD' } 'false' { 'SSD' } default { '' } }
+            $out.Add([pscustomobject]@{ Number = $num; Model = $model; Bus = (Get-BusName $bus); Media = $media; SizeGB = [math]::Round($cap / 1GB); Last = $e.TimeCreated; Gone = ($cap -le 0) })
+        }
+    } catch { }
+    , $out.ToArray()
+}
+
+function Get-DiskLabel($Disk) {
+    if (-not $Disk) { return '' }
+    $kind = switch ([string]$Disk.Bus) {
+        'USB' { 'USB-накопичувач (флешка чи зовнішній диск)' }
+        { $_ -in 'SD', 'MMC' } { 'картка памʼяті' }
+        { $_ -in 'NVMe', 'SATA', 'ATA', 'RAID', 'SAS', 'SCSI' } { if ($Disk.Media -eq 'HDD') { 'внутрішній жорсткий диск' } else { 'внутрішній SSD' } }
+        default { 'диск' }
+    }
+    '{0} {1} ({2}{3})' -f $kind, $Disk.Model, $Disk.Bus, $(if ($Disk.SizeGB -gt 0) { ', {0} ГБ' -f $Disk.SizeGB } else { '' })
+}
+
+# Which disk an event 7/11/51/129/153 is about ("\Device\Harddisk1\DR2" -> disk 1), in words. $Now: disks connected
+# now; $Known: Get-DiskHistory (the last arrival of that number before the event names it best).
+function Get-DiskEventLabel($Event, $Now, $Known = @()) {
+    $txt = (@($Event.Properties | ForEach-Object { [string]$_.Value }) -join ' ') + ' ' + [string]$Event.Message
+    $m = [regex]::Match($txt, 'Harddisk(\d+)')
+    if ($m.Success) {
+        $n = [int]$m.Groups[1].Value
+        $at = [datetime]$Event.TimeCreated
+        $cur = @($Now | Where-Object { $_.Number -eq $n })[0]
+        $k = @($Known | Where-Object { $_.Number -eq $n -and $_.Last -and $_.Last -le $at.AddSeconds(5) -and -not $_.Gone } | Sort-Object Last)
+        if ($k.Count) {
+            $d = $k[-1]
+            $still = $cur -and $cur.Model -eq $d.Model
+            return ('диск {0}: {1}{2}' -f $n, (Get-DiskLabel $d), $(if ($still) { '' } else { ', зараз відʼєднаний' }))
+        }
+        if ($cur) { return ('диск {0}: {1}' -f $n, (Get-DiskLabel $cur)) }
+        $inner = (@($Now | Where-Object { $_.Bus -ne 'USB' } | ForEach-Object { 'диск {0} {1}' -f $_.Number, $_.Model })) -join ', '
+        return ('диск {0}, зараз не підключений: найімовірніше флешка чи зовнішній диск{1}' -f $n, $(if ($inner) { ' (внутрішній: ' + $inner + ')' } else { '' }))
+    }
+    $m = [regex]::Match($txt, 'RaidPort(\d+)')
+    if ($m.Success) { return ('контролер дисків RaidPort{0}' -f $m.Groups[1].Value) }
+    ''
+}
+function Get-DiskEventWhat([int]$Id) {
+    switch ($Id) { 7 { 'пошкоджений блок' } 11 { 'помилка контролера' } 51 { 'помилка під час роботи з файлом підкачки' } 129 { 'диск не відповідав, Windows скинула його' } 153 { 'операцію довелося повторити' } default { 'помилка' } }
+}
+
+# Unexpected shutdowns of a period: one per Kernel-Power 41 (decoded, with the 6008 of the same boot), plus a 6008
+# with no 41 next to it. Oldest first.
+function Get-Crashes($Kp41, $E6008) {
+    $out = New-Object Collections.Generic.List[object]
+    foreach ($k in @($Kp41 | Where-Object { $_ } | Sort-Object TimeCreated)) { $out.Add((Get-ShutdownInfo $k $E6008)) }
+    foreach ($e in @($E6008 | Where-Object { $_ })) {
+        $t = $e.TimeCreated
+        if (@($Kp41 | Where-Object { $_ -and $t -ge $_.TimeCreated.AddMinutes(-2) -and $t -le $_.TimeCreated.AddMinutes(20) }).Count) { continue }
+        $la = Get-6008Time $e
+        $out.Add([pscustomobject]@{ Boot = $t; LastAlive = $la; Bugcheck = 0; BugcheckName = ''; PowerButton = $false; PowerButtonAt = $null; LongPress = $false
+            SleepState = 0; Standby = $false; Whea = 0; Fields = 0
+            Text = ('Попередній сеанс обірвався {0}; знову ввімкнули о {1}. Подробиць Windows не записала (є лише подія 6008).' -f $(if ($la) { $la.ToString('dd.MM о HH:mm:ss') } else { 'невідомо коли' }), $t.ToString('HH:mm')) })
+    }
+    , @($out | Sort-Object Boot)
+}
+
+# Disk errors grouped by disk: label, count per kind, last time; Removable for a USB stick or memory card.
+function Get-DiskErrorGroups($Events, $Now, $Known = @()) {
+    $g = [ordered]@{}
+    foreach ($e in @($Events | Where-Object { $_ } | Sort-Object TimeCreated)) {
+        $lab = Get-DiskEventLabel $e $Now $Known
+        if (-not $lab) { $lab = 'диск не вказано' }
+        if (-not $g.Contains($lab)) { $g[$lab] = [pscustomobject]@{ Label = $lab; Count = 0; Ids = @{}; Last = $null; Removable = ($lab -match 'USB-накопичувач|картка памʼяті|флешка') } }
+        $x = $g[$lab]; $x.Count++; $x.Ids[[int]$e.Id] = [int]$x.Ids[[int]$e.Id] + 1; $x.Last = $e.TimeCreated
+    }
+    , @($g.Values)
+}
+function Format-DiskErrorGroup($G) {
+    $what = (@($G.Ids.Keys | Sort-Object | ForEach-Object { '{0} (подія {1}){2}' -f (Get-DiskEventWhat $_), $_, $(if ($G.Ids[$_] -gt 1) { ' ×' + $G.Ids[$_] } else { '' }) })) -join ', '
+    '{0} — {1}, востаннє {2}' -f $G.Label, $what, $G.Last.ToString('dd.MM HH:mm')
 }

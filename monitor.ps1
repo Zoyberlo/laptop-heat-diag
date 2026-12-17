@@ -28,7 +28,9 @@ param(
     [string]$Subject,
     [string]$BodyFile,
     [string]$Attach,
-    [switch]$NoUpdate               # no automatic updates from GitHub (they are also off in the test modes above)
+    [switch]$NoUpdate,              # no automatic updates from GitHub (they are also off in the test modes above)
+    [switch]$SelfTestNow,           # testing: run the cooling test at once, whatever the time, power and idle time
+    [int]$SelfTestSeconds = 180     # length of the cooling test's load
 )
 
 $ErrorActionPreference = 'Continue'
@@ -116,12 +118,14 @@ $State = [ordered]@{
     lastReport = ''; nextReport = ''; lastReportFile = ''; lastReportSubject = ''
     lastSendOk = $null; lastSendAt = ''; lastSendError = ''; outbox = 0; meCpuPct = $null; meMemMB = $null; running = $true
     appVersion = $AppVersion; lastUpdateCheck = ''; lastUpdateError = ''
+    alertLast = @{}; alertDay = ''; alertDayN = 0; lastCrashCheck = ''; lastSelfTest = ''; selfTestTry = ''; zoneFlat = $false
 }
 $PrevLastSample = $null
 if (Test-Path -LiteralPath $StatePath) {
     try {
         $old = [IO.File]::ReadAllText($StatePath) | ConvertFrom-Json
-        foreach ($k in 'lastReport', 'lastReportFile', 'lastReportSubject', 'lastSendOk', 'lastSendAt', 'lastSendError') { if ($null -ne $old.$k) { $State[$k] = $old.$k } }
+        foreach ($k in 'lastReport', 'lastReportFile', 'lastReportSubject', 'lastSendOk', 'lastSendAt', 'lastSendError', 'alertDay', 'alertDayN', 'lastCrashCheck', 'lastSelfTest', 'selfTestTry', 'zoneFlat') { if ($null -ne $old.$k) { $State[$k] = $old.$k } }
+        if ($old.alertLast) { foreach ($p in $old.alertLast.PSObject.Properties) { $State.alertLast[$p.Name] = [string]$p.Value } }
         $PrevLastSample = ConvertTo-Time ([string]$old.lastSample)
     } catch { }
 }
@@ -493,10 +497,151 @@ function Get-Ev([hashtable]$Filter, [int]$Max = 1000) {
 }
 
 $ModelText = ''
+$ModelType = ''
 try {
     $csp = Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop
     $ModelText = ('{0} {1}' -f $csp.Vendor, $(if ($csp.Version -and $csp.Version -notmatch '^(None|System Version)$') { $csp.Version } else { $csp.Name })).Trim()
+    $ModelType = [string]$csp.Name
 } catch { }
+$CpuName = ''
+try { $CpuName = ([string](Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Name).Trim() } catch { }
+# ThinkPad T14s Gen 1 AMD (machine types 20UH, 20UJ): Notebookcheck measured about 18 W of sustained load in the
+# best-performance mode on a healthy unit.
+$RefSustainedW = if (($ModelText -match 'T14s Gen 1' -or $ModelType -match '^20U[HJ]') -and $CpuName -match 'AMD') { 18.0 } else { $null }
+
+# The weekly cooling test in the daily report: the latest result next to the earlier ones in the same power mode, and
+# what it means. Flags only for a test inside the report's period, so a finding is not repeated every day.
+function Get-SelfTestSection([datetime]$From, [datetime]$To) {
+    $res = @{ Lines = New-Object Collections.Generic.List[string]; Flags = New-Object Collections.Generic.List[string]; Oks = New-Object Collections.Generic.List[string]; Tag = '' }
+    $all = @()
+    if (Test-Path -LiteralPath $SelfTestPath) { try { $all = @(Import-Csv -LiteralPath $SelfTestPath -Encoding UTF8) } catch { } }
+    if (-not $all.Count) {
+        if ($Cfg.weeklyTest -ne $false) { $res.Lines.Add('Ще не було: тест запуститься сам, коли ноутбук буде від мережі й ним не користуватимуться 20 хв (з 8:00 до 22:00).') }
+        return $res
+    }
+    $mode = { param($m) if ($ModeNames[[string]$m]) { $ModeNames[[string]$m] } elseif ($m) { [string]$m } else { 'невідомий' } }
+    $one = {
+        param($r, [switch]$Full)
+        $p = New-Object Collections.Generic.List[string]
+        $w = Get-Num $r.WLast; $w0 = Get-Num $r.W30; $c = Get-Num $r.CpuC; $cm = Get-Num $r.CpuCMax; $fan = Get-Num $r.FanRpm; $mhz = Get-Num $r.MHz; $z = Get-Num $r.ZoneC; $u = Get-Num $r.UnitsSec
+        if ($null -ne $w) { $p.Add(('{0} Вт{1}' -f (F $w '0.#'), $(if ($Full -and $null -ne $w0) { ' наприкінці (на початку {0} Вт)' -f (F $w0 '0.#') } else { '' }))) }
+        if ($null -ne $c) { $p.Add(('{0} °C{1}' -f (F $c), $(if ($Full -and $null -ne $cm -and $cm -ge $c + 1) { ' (до {0})' -f (F $cm) } else { '' }))) }
+        elseif ($null -ne $z -and -not $State.zoneFlat) { $p.Add(('термозона ACPI {0} °C' -f (F $z '0.#'))) }
+        if ($null -ne $fan) { $p.Add(('вентилятор {0} об/хв' -f (F $fan))) }
+        if ($null -ne $mhz) { $p.Add(('{0} ГГц' -f (F ($mhz / 1000) '0.0'))) }
+        if ($Full -and $null -ne $c -and $null -ne $z -and -not $State.zoneFlat) { $p.Add(('термозона ACPI {0} °C' -f (F $z '0.#'))) }
+        if ($Full -and $null -ne $u) { $p.Add(('швидкість обчислень {0}' -f (F $u))) }
+        $p -join ', '
+    }
+    $ok = @($all | Where-Object { $_.Status -eq 'ok' })
+    $lastTry = $all[-1]
+    if ($ok.Count) {
+        $r = $ok[-1]
+        $rt = ConvertTo-Time ([string]$r.Time)
+        $res.Lines.Add(('Останній: {0}, режим живлення «{1}»: {2}.' -f $rt.ToString('dd.MM HH:mm', $Inv), (& $mode $r.Mode), (& $one $r -Full)))
+        $prev = @($ok | Select-Object -SkipLast 1 | Where-Object { $_.Mode -eq $r.Mode } | Select-Object -Last 4)
+        if ($prev.Count) {
+            [array]::Reverse($prev)
+            $res.Lines.Add('Раніше в тому самому режимі: ' + ((@($prev | ForEach-Object { '{0} — {1}' -f (ConvertTo-Time ([string]$_.Time)).ToString('dd.MM', $Inv), (& $one $_) })) -join '; ') + '.')
+        }
+        $other = @($ok | Select-Object -SkipLast 1 | Where-Object { $_.Mode -ne $r.Mode } | Select-Object -Last 1)
+        if ($other.Count) { $res.Lines.Add(('В іншому режимі («{0}», {1}): {2}. З ним не порівнюю: прошивка дає різну потужність у різних режимах.' -f (& $mode $other[0].Mode), (ConvertTo-Time ([string]$other[0].Time)).ToString('dd.MM', $Inv), (& $one $other[0]))) }
+
+        $mean = New-Object Collections.Generic.List[string]
+        $fresh = $rt -ge $From -and $rt -lt $To
+        $w = Get-Num $r.WLast; $w0 = Get-Num $r.W30; $c = Get-Num $r.CpuC; $cm = Get-Num $r.CpuCMax; $fan = Get-Num $r.FanRpm
+        $bad = $false
+        if ($null -ne $cm -and $cm -ge $HotC) {
+            $mean.Add(('За 3 хв навантаження процесор нагрівся до {0} °C: охолодження не справляється (пил у радіаторі, висохла термопаста або закриті отвори).' -f (F $cm)))
+            if ($fresh) { $res.Flags.Add(('Тест охолодження: процесор нагрівся до {0} °C за 3 хв навантаження. Охолодження не справляється.' -f (F $cm))) }
+            $bad = $true
+        }
+        if ($null -ne $fan -and $fan -lt 100 -and $null -ne $c -and $c -ge 70) {
+            $mean.Add(('Вентилятор не крутився ({0} об/хв) при {1} °C.' -f (F $fan), (F $c)))
+            if ($fresh) { $res.Flags.Add(('Тест охолодження: вентилятор не крутився при {0} °C.' -f (F $c))) }
+            $bad = $true
+        }
+        if ($null -ne $w -and $prev.Count) {
+            $pw = @($prev | ForEach-Object { Get-Num $_.WLast } | Where-Object { $null -ne $_ } | Sort-Object)
+            if ($pw.Count) {
+                $med = $pw[[int][math]::Floor(($pw.Count - 1) / 2)]
+                $ratio = $w / [math]::Max(0.1, $med)
+                if ($ratio -le 0.85) {
+                    $mean.Add(('Процесор тримає {0} Вт проти {1} Вт раніше в тому самому режимі ({2}% менше): охолодження погіршилось (пил, термопаста) або змінилися обмеження прошивки.' -f (F $w '0.#'), (F $med '0.#'), (F ((1 - $ratio) * 100))))
+                    if ($fresh) { $res.Flags.Add(('Тест охолодження: {0} Вт проти {1} Вт раніше в тому самому режимі ({2}% менше). Охолодження погіршилось.' -f (F $w '0.#'), (F $med '0.#'), (F ((1 - $ratio) * 100)))) }
+                    $bad = $true
+                } elseif ($ratio -ge 1.15) { $mean.Add(('Тримає більше, ніж раніше в тому самому режимі ({0} Вт проти {1} Вт): охолодження не гірше.' -f (F $w '0.#'), (F $med '0.#'))) }
+                else { $mean.Add(('Так само, як раніше в тому самому режимі ({0} Вт проти {1} Вт): охолодження не погіршилось.' -f (F $w '0.#'), (F $med '0.#'))) }
+            }
+        } elseif ($null -ne $w) { $mean.Add(('Це перший результат у режимі «{0}»: з ним порівнюватимуться наступні тижні.' -f (& $mode $r.Mode))) }
+        if ($null -ne $w -and $null -ne $w0 -and $w0 -gt 0 -and $w / $w0 -le 0.8) {
+            $why = if ($null -ne $c -and $c -ge 88) { 'і температура біля межі: це нагрів' }
+                elseif ($null -ne $c -and $c -ge 80) { 'а процесор при цьому {0} °C: прошивка стримує нагрів, знижуючи потужність. Якщо з тижнями ватів стає менше при тій самій температурі, це пил чи термопаста' -f (F $c) }
+                elseif ($null -ne $c) { 'а температура невисока: це обмеження потужності, яке задає прошивка в цьому режимі, а не перегрів' }
+                else { 'процесор доходить до межі температури чи потужності, яку задає прошивка' }
+            $mean.Add(('Потужність падає вже за 3 хв ({0} → {1} Вт), {2}.' -f (F $w0 '0.#'), (F $w '0.#'), $why))
+        }
+        if ($RefSustainedW -and $null -ne $w) {
+            if ($r.Mode -eq 'performance') {
+                if ($w -lt $RefSustainedW * 0.85) {
+                    $mean.Add(('Справний T14s Gen 1 AMD у режимі «максимальна продуктивність» тримає близько {0} Вт тривалого навантаження (за вимірами Notebookcheck), а цей — {1} Вт: охолодження гірше за норму.' -f (F $RefSustainedW), (F $w '0.#')))
+                    if ($fresh) { $res.Flags.Add(('Тест охолодження: {0} Вт у режимі «максимальна продуктивність», а справний T14s Gen 1 AMD тримає близько {1} Вт.' -f (F $w '0.#'), (F $RefSustainedW))) }
+                    $bad = $true
+                } else { $mean.Add(('Це близько до справного T14s Gen 1 AMD: той тримає близько {0} Вт у режимі «максимальна продуктивність» (Notebookcheck).' -f (F $RefSustainedW))) }
+            } else { $mean.Add(('Орієнтир: справний T14s Gen 1 AMD тримає близько {0} Вт у режимі «максимальна продуктивність» (Notebookcheck). У режимі «{1}» прошивка дає менше, тож порівнювати варто з тестами в тому самому режимі.' -f (F $RefSustainedW), (& $mode $r.Mode))) }
+        }
+        if ($mean.Count) { $res.Lines.Add('Що це означає: ' + ($mean -join ' ')) }
+        if ($fresh -and -not $bad) { $res.Oks.Add(('Тест охолодження {0}: {1}.' -f $rt.ToString('dd.MM HH:mm', $Inv), (& $one $r))) }
+        if ($fresh -and $bad) { $res.Tag = 'охолодження' }
+    } else { $res.Lines.Add('Завершених тестів ще немає.') }
+    if ($lastTry.Status -ne 'ok') {
+        $why = switch -Wildcard ([string]$lastTry.Status) { '*user' { 'хтось почав користуватися ноутбуком' } '*power' { 'ноутбук відʼєднали від мережі' } '*oneoff' { 'почалася разова перевірка' } '*stop' { 'монітор зупинили' } default { 'помилка' } }
+        $res.Lines.Add(('Спробу {0} перервано через {1} с: {2}. Наступна — коли ноутбук знову простоїть 20 хв.' -f (ConvertTo-Time ([string]$lastTry.Time)).ToString('dd.MM HH:mm', $Inv), $lastTry.Sec, $why))
+    }
+    if ($Cfg.weeklyTest -eq $false) { $res.Lines.Add('Тест вимкнено в налаштуваннях.') }
+    $res
+}
+
+# What the monitor saw in the last minute before an unexpected shutdown or a freeze (its data files, also of earlier days).
+# $zoneFlat: the report's own verdict inside New-Report, the last report's (state) elsewhere.
+function Get-CrashContext($C) {
+    $boot = [datetime]$C.Boot
+    $look = if ($C.LastAlive) { ([datetime]$C.LastAlive).AddHours(-12) } else { $boot.AddHours(-12) }
+    $rs = Import-Period 'samples' $look $boot 'Time'
+    if (-not $rs.Count) { return 'Монітор тоді не працював: за 12 год до цього записів немає.' }
+    $lastT = ConvertTo-Time ([string]$rs[$rs.Count - 1].Time)
+    if ($C.LastAlive -and $lastT -lt ([datetime]$C.LastAlive).AddMinutes(-3)) { return ('Монітор тоді не працював: його останній запис о {0}.' -f $lastT.ToString('dd.MM HH:mm:ss', $Inv)) }
+    $w0 = Format-Time $lastT.AddSeconds(-60)
+    $win = @($rs | Where-Object { [string]::CompareOrdinal([string]$_.Time, $w0) -ge 0 })
+    $se = Import-Period 'sensors' $lastT.AddSeconds(-60) $lastT.AddSeconds(11) 'Time'
+    $rng = {
+        param($Vals, [string]$Fmt)
+        $v = @($Vals | Where-Object { $null -ne $_ })
+        if (-not $v.Count) { return $null }
+        $a = F ($v | Measure-Object -Minimum).Minimum $Fmt; $b = F ($v | Measure-Object -Maximum).Maximum $Fmt
+        if ($a -eq $b) { $b } else { '{0}–{1}' -f $a, $b }
+    }
+    $p = New-Object Collections.Generic.List[string]
+    $x = & $rng @($win | ForEach-Object { Get-Num $_.CpuPct }) '0'; if ($x) { $p.Add("процесор $x%") }
+    $x = & $rng @($win | ForEach-Object { Get-Num $_.FreqMHz } | Where-Object { $null -ne $_ } | ForEach-Object { $_ / 1000 }) '0.0'; if ($x) { $p.Add("$x ГГц") }
+    $x = & $rng @($se | ForEach-Object { Get-Num $_.CpuC }) '0'
+    if ($x) { $p.Add("температура процесора $x °C") }
+    elseif (-not $zoneFlat) { $x = & $rng @($win | ForEach-Object { Get-Num $_.ZoneC }) '0'; if ($x) { $p.Add("термозона ACPI $x °C") } }
+    $x = & $rng @($se | ForEach-Object { Get-Num $_.FanRpm }) '0'; if ($x) { $p.Add($(if ($x -eq '0') { 'вентилятор стояв (0 об/хв)' } else { "вентилятор $x об/хв" })) }
+    $x = & $rng @($se | ForEach-Object { Get-Num $_.PkgW }) '0.#'
+    if (-not $x) { $x = & $rng @($win | ForEach-Object { Get-Num $_.PkgW }) '0.#' }
+    if ($x) { $p.Add("$x Вт") }
+    $last = $win[-1]
+    if ($last.Power -eq 'battery') { $b = Get-Num $last.BattPct; $p.Add($(if ($null -ne $b -and $b -ge 0) { 'від батареї, заряд {0}%' -f (F $b) } else { 'від батареї' })) }
+    elseif ($last.Power -eq 'AC') { $p.Add('від мережі') }
+    if ($last.App) { $p.Add('активна програма ' + $last.App) }
+    $top = @{}
+    foreach ($r in $win) { foreach ($tok in ([string]$r.Top -split ' ')) { $kv = $tok -split ':'; if ($kv.Count -eq 2) { $v = Get-Num $kv[1]; if ($null -ne $v) { $top[$kv[0]] = [double]$top[$kv[0]] + $v } } } }
+    $tp = @($top.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3 | Where-Object { $_.Value / $win.Count -ge 1 } | ForEach-Object { '{0} {1}%' -f $_.Key, (F ($_.Value / $win.Count)) })
+    if ($tp.Count) { $p.Add('найбільше навантажували: ' + ($tp -join ', ')) }
+    $head = if ($C.LastAlive) { 'Остання хвилина за даними монітора (до {0})' -f $lastT.ToString('HH:mm:ss', $Inv) } else { 'Останній запис монітора перед вимкненням — {0}; хвилина до нього' -f $lastT.ToString('dd.MM HH:mm:ss', $Inv) }
+    $head + ': ' + ($p -join ', ') + '.'
+}
 
 function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $rows = Import-Period 'samples' $From $To 'Time'
@@ -529,7 +674,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $lat = Get-Num $r.DiskLatMs; $busy = Get-Num $r.DiskBusyPct; $gpu = Get-Num $r.GpuPct; $idle = Get-Num $r.IdleSec; $late = Get-Num $r.MaxLateMs
         $hk = $r.Time.Substring(0, 13)
         $tph = if ($oneoff.Count) { & $inOneOff ([string]$r.Time) } else { $null }
-        $heavy = $tph -in 'stress', 'cool'
+        $heavy = $tph -in 'stress', 'cool', 'selftest'
         $h = $hours[$hk]
         if (-not $h) { $h = @{ CpuSum = 0.0; N = 0; Zone = $null; W = $null; Ssd = $null; MinFreq = $null; Apps = @{} }; $hours[$hk] = $h }
         $h.N++
@@ -593,7 +738,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             $t = ConvertTo-Time ([string]$r.Time)
             $sT.Add($(if ($t) { $t.Ticks } else { 0L }))
             $sC.Add((Get-Num $r.CpuC)); $sF.Add((Get-Num $r.FanRpm))
-            $sH.Add($(if ($oneoff.Count) { (& $inOneOff ([string]$r.Time)) -in 'stress', 'cool' } else { $false }))
+            $sH.Add($(if ($oneoff.Count) { (& $inOneOff ([string]$r.Time)) -in 'stress', 'cool', 'selftest' } else { $false }))
         }
         # one row stands for the usual gap between rows (10 s by design), whatever the logger interval
         $gaps = New-Object Collections.Generic.List[double]
@@ -668,8 +813,10 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     # processes: average share of the whole CPU over the covered time, and while nobody used the laptop
     # disk: MB read + written per process (all file I/O, network files included), and during the slow-disk moments
     $pAll = @{}; $pIdle = @{}; $ioAll = @{}; $ioBad = @{}; $pDet = @{}; $pDetIdle = @{}
+    $selfRuns = @($oneoff | Where-Object { $_.Phase -eq 'selftest' })   # the monitor's own cooling test is not a culprit
     foreach ($p in $procRows) {
         $c = Get-Num $p.Cpu
+        if ($null -ne $c -and $selfRuns.Count) { $pt = [string]$p.Time; foreach ($o in $selfRuns) { if ([string]::CompareOrdinal($pt, $o.Start) -ge 0 -and [string]::CompareOrdinal($pt, $o.End) -le 0) { $c = $null; break } } }
         if ($null -ne $c) {
             $pAll[$p.Name] = [double]$pAll[$p.Name] + $c
             $dt = [string]$p.Detail
@@ -701,16 +848,17 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $diskCulprits = (@($ioBad.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { '{0} {1}' -f $_.Key, (& $fmtMB $_.Value) })) -join ', '
 
     # Windows events in the period
-    $sys = Get-Ev @{ LogName = 'System'; Id = 41, 6008, 1001, 4101, 129, 153, 7, 51, 2004, 37, 42, 107, 506, 507, 1; StartTime = $From; EndTime = $To } 3000
-    $ev = @{ Unexpected = @(); Bsod = @(); GpuReset = @(); Disk = @(); LowMem = @(); Kpp = @(); Sleep = @() }
+    $sys = Get-Ev @{ LogName = 'System'; Id = 41, 6008, 1001, 4101, 129, 153, 7, 11, 51, 2004, 37, 42, 107, 506, 507, 1; StartTime = $From; EndTime = $To } 3000
+    $ev = @{ Kp41 = @(); E6008 = @(); Bsod = @(); GpuReset = @(); Disk = @(); LowMem = @(); Kpp = @(); Sleep = @() }
     foreach ($x in $sys) {
         $pn = [string]$x.ProviderName
         switch ($x.Id) {
-            41 { if ($pn -match 'Kernel-Power') { $ev.Unexpected += $x } }
-            6008 { $ev.Unexpected += $x }
+            41 { if ($pn -match 'Kernel-Power') { $ev.Kp41 += $x } }
+            6008 { if ($pn -eq 'EventLog') { $ev.E6008 += $x } }
             1001 { if ($pn -match 'WER-SystemErrorReporting|BugCheck') { $ev.Bsod += $x } }
             4101 { $ev.GpuReset += $x }
-            { $_ -in 129, 153, 7, 51 } { if ($pn -match 'disk|stor|nvme|iaStor|amd_?sata') { $ev.Disk += $x } }
+            # by provider: Kernel-Boot 153 and Hyper-V 129 are not disk events
+            { $_ -in 129, 153, 7, 11, 51 } { if ($pn -match 'disk|stor|nvme|iaStor|ahci|amd_?sata') { $ev.Disk += $x } }
             2004 { $ev.LowMem += $x }
             37 { if ($pn -match 'Kernel-Processor-Power') { $ev.Kpp += $x } }
             { $_ -in 42, 107, 506, 507 } { if ($pn -match 'Kernel-Power') { $ev.Sleep += $x } }
@@ -737,6 +885,15 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     }
     $wer = $werNew.ToArray()
     $thermalEv = Get-Ev @{ LogName = 'Microsoft-Windows-Kernel-Power/Thermal-Operational'; StartTime = $From; EndTime = $To } 200
+    # Unexpected shutdowns: one per Kernel-Power 41 (with the 6008 of the same boot), plus a 6008 left alone.
+    $crashes = Get-Crashes $ev.Kp41 $ev.E6008; $crashes = @($crashes)
+    # Disk errors with the disk they are about (model and bus, also for a USB stick pulled out since).
+    $diskGroups = @(); $diskLab = @{}
+    if ($ev.Disk.Count) {
+        $dNow = Get-DiskInventory; $dHist = Get-DiskHistory $From.AddDays(-30)
+        foreach ($x in $ev.Disk) { $diskLab[[string]$x.RecordId] = Get-DiskEventLabel $x $dNow $dHist }
+        $diskGroups = Get-DiskErrorGroups $ev.Disk $dNow $dHist; $diskGroups = @($diskGroups)
+    }
 
     # sleep / standby / monitor off: stalls overlapping these are not freezes
     $quiet = New-Object Collections.Generic.List[object]
@@ -803,6 +960,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     } else { $oks.Add('Вікна програм не зависали.') }
     # An ACPI zone that does not move at all (27.9 °C under any load) is not a CPU sensor: say so instead of "ok".
     $zoneFlat = ($s.zoneN -ge 30 -and ($s.zoneMax - $s.zoneMin) -lt 1 -and $s.zoneMax -lt 50)
+    if ($s.zoneN -ge 30) { $State.zoneFlat = [bool]$zoneFlat }   # for the urgent letters between reports
     if ($useSensT) {
         # real CPU temperature from the sensor; the ACPI zone is not used for verdicts then
         $c90min = & $smin $sn.c90
@@ -886,7 +1044,11 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         if (-not $tags.Contains('диск')) { $tags.Add('диск') }
     }
     if ($diskCulprits -and ($s.diskBusyN -ge (60 / $iv) -or $s.diskSlowN -ge (60 / $iv))) { $flags.Add('Найбільше читали й писали в ці хвилини: ' + $diskCulprits + '.') }
-    if ($ev.Disk.Count) { $flags.Add(('Помилки диска або контролера в журналі: {0}.' -f $ev.Disk.Count)); if (-not $tags.Contains('диск')) { $tags.Add('диск') } }
+    foreach ($g in $diskGroups) {
+        $flags.Add(('Помилки диска в журналі: {0}.{1}' -f (Format-DiskErrorGroup $g), $(if ($g.Removable) { ' Це не внутрішній диск ноутбука, а знімний накопичувач: ноутбуку його збої не шкодять, але програма, запущена з нього, може зависнути.' } else { '' })))
+    }
+    if (@($diskGroups | Where-Object { -not $_.Removable }).Count) { if (-not $tags.Contains('диск')) { $tags.Add('диск') } }
+    elseif ($diskGroups.Count) { $tags.Add('збій флешки') }
     if ($null -ne $s.ssdMax) {
         if ($s.ssdMax -ge 70) { $flags.Add(('SSD нагрівався до {0} °C: при 70+ °C він сам сповільнюється.' -f (F $s.ssdMax))); $tags.Add('SSD гарячий') }
         else { $oks.Add(('SSD до {0} °C.' -f (F $s.ssdMax))) }
@@ -897,8 +1059,10 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $tags.Add('памʼять')
     }
     if ($ev.LowMem.Count) { $flags.Add(('Windows попереджала про нестачу памʼяті (подія 2004): {0}.' -f $ev.LowMem.Count)) }
+    foreach ($c in @($crashes | Select-Object -Last 3)) { $flags.Add('Аварійне вимкнення. ' + $c.Text) }
+    if ($crashes.Count -gt 3) { $flags.Add(('Усього аварійних вимкнень: {0}, усі в розділі «АВАРІЙНІ ВИМКНЕННЯ».' -f $crashes.Count)) }
+    if ($crashes.Count) { $tags.Insert(0, $(if ($crashes.Count -gt 1) { 'аварійні вимкнення {0}' -f $crashes.Count } else { 'аварійне вимкнення' })) }
     $crash = @()
-    if ($ev.Unexpected.Count) { $crash += 'аварійних вимкнень {0}' -f $ev.Unexpected.Count }
     if ($ev.Bsod.Count) { $crash += 'синіх екранів {0}' -f $ev.Bsod.Count }
     if ($whea.Count) { $crash += 'апаратних помилок WHEA {0}' -f $whea.Count }
     if ($ev.GpuReset.Count) { $crash += 'перезапусків відеодрайвера {0}' -f $ev.GpuReset.Count }
@@ -908,7 +1072,8 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $crash += 'драйвер переставав відповідати й Windows його перезапускала (LiveKernelEvent) {0}: {1}' -f $wer.Count, ($lkCodes -join ', ')
     }
     if ($crash.Count) { $flags.Add('Збої: ' + ($crash -join ', ') + '.'); $tags.Add('збої') }
-    else { $oks.Add('Аварійних вимкнень, синіх екранів і апаратних помилок не було.') }
+    elseif (-not $crashes.Count) { $oks.Add('Аварійних вимкнень, синіх екранів і апаратних помилок не було.') }
+    else { $oks.Add('Синіх екранів і апаратних помилок не було.') }
     if ($s.idleN -ge (300 / $iv)) {
         $idleAvg = $s.idleCpuSum / $s.idleN
         $topIdle = @($pIdle.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { '{0} {1}%{2}' -f $_.Key, (F ($_.Value / $s.idleN) '0.#'), (& $detText $pDetIdle $_.Key $s.idleN) })
@@ -942,6 +1107,12 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     }
     $sensVer = ''
     try { $vp = Join-Path $env:ProgramFiles 'HeatDiag\version.txt'; if (Test-Path -LiteralPath $vp) { $sensVer = ([IO.File]::ReadAllText($vp)).Trim() } } catch { }
+
+    # ---- weekly cooling test
+    $stSec = Get-SelfTestSection $From $To
+    foreach ($x in $stSec.Flags) { $flags.Add($x) }
+    foreach ($x in $stSec.Oks) { $oks.Add($x) }
+    if ($stSec.Tag) { $tags.Add($stSec.Tag) }
 
     $me = ''
     if ($null -ne $State.meCpuPct) { $me = 'Сам монітор: {0}% процесора, {1} МБ памʼяті.' -f (F $State.meCpuPct '0.0#'), (F $State.meMemMB) }
@@ -981,7 +1152,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $L.Add('Живлення: ' + ($pw -join '; ') + '.')
     if ($s.idleN) { $L.Add(('Без миші й клавіатури 5+ хв: {0}.' -f (& $dur $s.idleN))) }
     $fromS = Format-Time $From; $toS = Format-Time $To
-    foreach ($g in @($oneoff | Where-Object { [string]::CompareOrdinal($_.End, $fromS) -ge 0 -and [string]::CompareOrdinal($_.Start, $toS) -le 0 } | Group-Object Run)) {
+    foreach ($g in @($oneoff | Where-Object { $_.Phase -ne 'selftest' -and [string]::CompareOrdinal($_.End, $fromS) -ge 0 -and [string]::CompareOrdinal($_.Start, $toS) -le 0 } | Group-Object Run)) {
         $rs = ConvertTo-Time (@($g.Group | Sort-Object Start)[0].Start); $re = ConvertTo-Time (@($g.Group | Sort-Object End)[-1].End)
         $txt = 'Разова перевірка: {0}–{1}' -f $rs.ToString('dd.MM HH:mm', $Inv), $re.ToString('HH:mm', $Inv)
         foreach ($ph in @($g.Group | Where-Object { $_.Phase -in 'stress', 'scan' })) {
@@ -1010,6 +1181,11 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         if ($null -ne $sn.ecMax) { $L.Add(('Датчик контролера плати (EC): до {0} °C.' -f (F $sn.ecMax))) }
         if ($limMax.Count) { $L.Add('Ліміти процесора, найбільші значення: ' + ((@($limMax.Keys | ForEach-Object { '{0} {1}' -f $_, (F $limMax[$_] '0.#') })) -join ', ') + '.') }
         $L.Add(('Записів датчиків: {0}, разом {1}.' -f $sens.Count, (Format-Dur ($sens.Count * $sIv))))
+    }
+    if ($stSec.Lines.Count) {
+        $L.Add('')
+        $L.Add('ТЕСТ ОХОЛОДЖЕННЯ (раз на тиждень: 3 хв повного навантаження, коли ноутбук від мережі й ним не користуються)')
+        foreach ($x in $stSec.Lines) { $L.Add($x) }
     }
 
     $L.Add('')
@@ -1067,6 +1243,15 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('ПОВНІ ЗАВИСАННЯ СИСТЕМИ (стан за секунди до них)')
         foreach ($f in @($freezes | Select-Object -First 30)) { $L.Add(('  {0}  {1,7}  {2}' -f $f.Start.ToString('dd.MM HH:mm:ss', $Inv), (Format-Dur $f.Sec), (Get-Context $f.Start))) }
     }
+    if ($crashes.Count) {
+        $L.Add('')
+        $L.Add('АВАРІЙНІ ВИМКНЕННЯ (за журналом Windows і даними монітора)')
+        foreach ($c in $crashes) {
+            $L.Add(('  {0}  {1}' -f ([datetime]$c.Boot).ToString('dd.MM HH:mm', $Inv), $c.Text))
+            $ctx = try { Get-CrashContext $c } catch { 'Дані монітора прочитати не вдалося: ' + $_.Exception.Message }
+            $L.Add('               ' + $ctx)
+        }
+    }
     if ($hangList.Count) {
         $L.Add('')
         $L.Add('ВІКНА, ЩО НЕ ВІДПОВІДАЛИ')
@@ -1076,7 +1261,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('')
         $L.Add(('Сон, режим очікування, вимкнення: {0} {1}, разом {2}.' -f $quiet.Count, (Get-Plural $quiet.Count 'раз' 'рази' 'разів'), (Format-Dur $sleepSec)))
     }
-    $evList = @($ev.Unexpected) + @($ev.Bsod) + @($whea) + @($ev.GpuReset) + @($ev.Disk) + @($ev.LowMem) + @($wer) + @($appEv) | Where-Object { $_ } | Sort-Object TimeCreated
+    $evList = @($ev.Kp41) + @($ev.E6008) + @($ev.Bsod) + @($whea) + @($ev.GpuReset) + @($ev.Disk) + @($ev.LowMem) + @($wer) + @($appEv) | Where-Object { $_ } | Sort-Object TimeCreated
     if ($evList.Count) {
         $L.Add('')
         $L.Add('ПОДІЇ WINDOWS')
@@ -1087,6 +1272,9 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
                 $dmp = [regex]::Match([string]$x.Properties[15].Value, '-(\d{8}-\d{4})\.dmp')
                 $msg = 'LiveKernelEvent {0}: драйвер не відповідав, Windows його перезапустила{1}' -f $x.Properties[5].Value, $(if ($dmp.Success) { ' (дамп ' + [datetime]::ParseExact($dmp.Groups[1].Value, 'yyyyMMdd-HHmm', $Inv).ToString('dd.MM HH:mm', $Inv) + ')' } else { '' })
             }
+            if ($x.Id -eq 41 -and $x.ProviderName -match 'Kernel-Power') { $msg = 'аварійне вимкнення, подробиці вище' }
+            if ($x.Id -eq 6008) { $la = Get-6008Time $x; $msg = 'попередній сеанс обірвався' + $(if ($la) { ' ' + $la.ToString('dd.MM о HH:mm:ss', $Inv) } else { '' }) }
+            if ($diskLab.ContainsKey([string]$x.RecordId)) { $msg = '{0}: {1}' -f (Get-DiskEventWhat $x.Id), $(if ($diskLab[[string]$x.RecordId]) { $diskLab[[string]$x.RecordId] } else { $msg }) }
             if ($msg.Length -gt 160) { $msg = $msg.Substring(0, 160) + '…' }
             $L.Add(('  {0}  {1} {2}  {3}' -f $x.TimeCreated.ToString('dd.MM HH:mm:ss', $Inv), ($x.ProviderName -replace '^Microsoft-Windows-', ''), $x.Id, $msg))
         }
@@ -1112,6 +1300,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         }
         $sensInvFile = Join-Path $DataDir 'sensors-inventory.txt'   # not $inv: names are case-insensitive and $Inv is the culture
         if (Test-Path -LiteralPath $sensInvFile) { Copy-Item -LiteralPath $sensInvFile -Destination $stage }
+        if (Test-Path -LiteralPath $SelfTestPath) { Copy-Item -LiteralPath $SelfTestPath -Destination $stage }
         $cfgCopy = Read-MonitorConfig $ConfigPath
         [IO.File]::WriteAllText((Join-Path $stage 'monitor-info.txt'), (@(
             ('computer: {0} ({1})' -f $env:COMPUTERNAME, $ModelText), ('period: {0} .. {1}' -f (Format-Time $From), (Format-Time $To)),
@@ -1162,7 +1351,7 @@ function Send-Outbox {
 
 function Remove-OldFiles {
     $cut = (Get-Date).AddDays(-30)
-    Get-ChildItem -LiteralPath $DataDir -Filter *.csv -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut } | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $DataDir -Filter *.csv -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut -and $_.Name -ne 'selftest.csv' } | Remove-Item -Force -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $SentDir -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut.AddDays(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue
     $old = @(Get-ChildItem -LiteralPath $Outbox -Filter *.zip -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -Skip 14)
     foreach ($z in $old) { Remove-Item -LiteralPath $z.FullName, ([IO.Path]::ChangeExtension($z.FullName, '.txt')) -Force -ErrorAction SilentlyContinue }
@@ -1192,7 +1381,323 @@ function Invoke-Report([string]$Reason) {
 function Write-WatchEpisode([string]$Line) {
     $p = $Line -split '\|', 4
     $t = ConvertTo-Time $p[0]
-    if ($t) { Add-Episode $t ([double]::Parse($p[1], $Inv)) $p[2] $p[3] }
+    if (-not $t) { return }
+    $sec = [double]::Parse($p[1], $Inv)
+    Add-Episode $t $sec $p[2] $p[3]
+    # a full freeze of 5 s or more (a minute and longer is sleep): an urgent letter, once sleep is ruled out
+    if ($p[2] -eq 'stall' -and $sec -ge 5 -and $sec -lt 60) { $PendingFreeze.Add(@{ Start = $t; Sec = $sec; Due = (Get-Date).AddSeconds(60) }) }
+}
+
+# ------------------------------------------------------------------ urgent letters
+# Sent at once, not with the daily report: an unexpected shutdown found after the start, the CPU at 95+ °C for over
+# a minute, the fan standing still with the CPU over 80 °C for over a minute, a full freeze of the system. At most
+# one letter of a kind in 6 hours and 4 a day; none while the one-off check or the cooling test runs.
+$HotC = if ($CpuName -match 'Intel') { 100 } else { 95 }   # where the CPU throttles itself: Intel at 100 °C, Ryzen 4000 at about 95 °C
+$PendingFreeze = New-Object Collections.Generic.List[object]
+$SensTail = @{ Path = ''; Pos = 0L; Idx = $null; Rows = New-Object Collections.Generic.List[object] }
+$OneOffActivePath = Join-Path $DataDir 'oneoff-active.csv'
+$SelfTestPath = Join-Path $DataDir 'selftest.csv'
+$ModeNames = @{ efficiency = 'максимальна економія'; 'better-battery' = 'краща автономність'; balanced = 'збалансований'; performance = 'максимальна продуктивність' }
+
+# The one-off check (heat-diag.ps1) is running: it writes Start,End,Run rows into oneoff-active.csv, End being the
+# planned end first and the real end when it finishes.
+function Test-OneOffActive {
+    if (-not (Test-Path -LiteralPath $OneOffActivePath)) { return $false }
+    $last = @{}
+    try { foreach ($r in @(Import-Csv -LiteralPath $OneOffActivePath)) { $last[[string]$r.Run] = $r } } catch { return $false }
+    $now = Format-Time (Get-Date)
+    foreach ($r in $last.Values) { if ([string]::CompareOrdinal([string]$r.Start, $now) -le 0 -and [string]::CompareOrdinal($now, [string]$r.End) -le 0) { return $true } }
+    $false
+}
+function Test-AlertQuiet { (Test-OneOffActive) -or [bool]$SelfTest }
+
+# New rows of today's sensor file (written by the elevated logger every 10 s), read from where the last call stopped;
+# the last 6 minutes are kept.
+function Update-SensorTail {
+    $now = Get-Date
+    $tl = $SensTail
+    $p = Join-Path $DataDir ('sensors-{0}.csv' -f $now.ToString('yyyy-MM-dd', $Inv))
+    if ($p -ne $tl.Path) { $tl.Path = $p; $tl.Pos = 0L; $tl.Idx = $null }
+    if ([IO.File]::Exists($p)) {
+        $fs = $null
+        try {
+            $fs = New-Object IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            if ($fs.Length -lt $tl.Pos) { $tl.Pos = 0L; $tl.Idx = $null }
+            $partial = $false
+            if (-not $tl.Idx) {
+                $buf = New-Object byte[] ([int][math]::Min(4096, $fs.Length))
+                $n = $fs.Read($buf, 0, $buf.Length)
+                $nl = [Array]::IndexOf($buf, [byte]10, 0, $n)
+                if ($nl -lt 0) { return }
+                $cols = ([Text.Encoding]::UTF8.GetString($buf, 0, $nl).Trim().TrimStart([char]0xFEFF)) -split ','
+                $tl.Idx = @{}; for ($i = 0; $i -lt $cols.Count; $i++) { $tl.Idx[$cols[$i]] = $i }
+                $tl.Pos = [math]::Max([long]($nl + 1), $fs.Length - 32768)
+                $partial = $tl.Pos -gt $nl + 1
+            }
+            if ($fs.Length -gt $tl.Pos) {
+                $fs.Position = $tl.Pos
+                $buf = New-Object byte[] ([int][math]::Min(1MB, $fs.Length - $tl.Pos))
+                $n = $fs.Read($buf, 0, $buf.Length)
+                $end = [Array]::LastIndexOf($buf, [byte]10, $n - 1)
+                if ($end -ge 0) {
+                    $tl.Pos += $end + 1
+                    $ix = $tl.Idx
+                    foreach ($ln in ([Text.Encoding]::UTF8.GetString($buf, 0, $end + 1) -split "`r?`n")) {
+                        if ($partial) { $partial = $false; continue }
+                        if (-not $ln) { continue }
+                        $v = $ln -split ','
+                        $rt = ConvertTo-Time $v[[int]$ix['Time']]
+                        if (-not $rt) { continue }
+                        $get = { param($c) if ($ix.ContainsKey($c) -and $ix[$c] -lt $v.Count) { Get-Num $v[$ix[$c]] } else { $null } }
+                        $tl.Rows.Add([pscustomobject]@{ T = $rt; C = (& $get 'CpuC'); F = (& $get 'FanRpm'); W = (& $get 'PkgW') })
+                    }
+                }
+            }
+        } catch {
+        } finally { if ($fs) { $fs.Dispose() } }
+    }
+    $cut = $now.AddMinutes(-6)
+    while ($tl.Rows.Count -and $tl.Rows[0].T -lt $cut) { $tl.Rows.RemoveAt(0) }
+}
+
+# The run of sensor rows passing $Test that ends at the newest row (a gap of more than 30 s breaks it).
+function Get-TailRun([scriptblock]$Test) {
+    $rows = $SensTail.Rows
+    $i = $rows.Count - 1
+    if ($i -lt 0 -or ((Get-Date) - $rows[$i].T).TotalSeconds -gt 40 -or -not (& $Test $rows[$i])) { return $null }
+    $a = $i
+    while ($a -gt 0 -and ($rows[$a].T - $rows[$a - 1].T).TotalSeconds -le 30 -and (& $Test $rows[$a - 1])) { $a-- }
+    $sel = $rows.GetRange($a, $i - $a + 1).ToArray()
+    @{ From = $rows[$a].T; To = $rows[$i].T; Sec = ($rows[$i].T - $rows[$a].T).TotalSeconds; Rows = $sel
+       CMax = ($sel | Measure-Object C -Maximum).Maximum; FAvg = (@($sel | Where-Object { $null -ne $_.F }) | Measure-Object F -Average).Average
+       WAvg = (@($sel | Where-Object { $null -ne $_.W }) | Measure-Object W -Average).Average }
+}
+
+function Test-AlertAllowed([string]$Kind) {
+    if ($Cfg.alerts -eq $false) { return $false }
+    $now = Get-Date
+    $day = $now.ToString('yyyy-MM-dd', $Inv)
+    if ($State.alertDay -ne $day) { $State.alertDay = $day; $State.alertDayN = 0 }
+    if ([int]$State.alertDayN -ge 4) { return $false }
+    $last = ConvertTo-Time ([string]$State.alertLast[$Kind])
+    -not ($last -and ($now - $last).TotalHours -lt 6)
+}
+
+# An urgent letter goes through the outbox like a report: sent at once, or as soon as the laptop is online again.
+# Attached: the monitor's data of the day of the event and of today.
+function Send-Alert([string]$Kind, [string]$What, [string[]]$Lines, [datetime]$At) {
+    if (-not (Test-AlertAllowed $Kind)) { Write-Log ('urgent letter held back (switched off or over the limit): ' + $Kind); return $false }
+    $now = Get-Date
+    $State.alertLast[$Kind] = Format-Time $now
+    $State.alertDayN = [int]$State.alertDayN + 1
+    $subject = 'Ноутбук {0}: ТЕРМІНОВО — {1}' -f $env:COMPUTERNAME, $What
+    $body = (@(('Ноутбук {0}{1}, {2}.' -f $env:COMPUTERNAME, $(if ($ModelText) { " ($ModelText)" } else { '' }), $now.ToString('dd.MM.yyyy HH:mm', $Inv)), '') + $Lines + @('',
+        'Такі листи монітор надсилає одразу, не чекаючи щоденного звіту: не частіше разу на 6 год для кожного виду й не більше 4 на день. Вимкнути їх можна в програмі, у розділі фонового моніторингу («Термінові листи»). У вкладенні дані монітора за цей день.')) -join "`r`n"
+    $name = 'alert-{0}-{1}-{2}' -f $env:COMPUTERNAME, $now.ToString('yyyyMMdd-HHmmss', $Inv), $Kind
+    $stage = Join-Path ([IO.Path]::GetTempPath()) ('heatalert-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    try {
+        [IO.File]::WriteAllText((Join-Path $stage 'alert.txt'), $body, $Utf8Bom)
+        foreach ($d in @($At.Date, $now.Date | Sort-Object -Unique)) {
+            foreach ($k in 'samples', 'sensors', 'episodes', 'oneoff') {
+                $p = Join-Path $DataDir ('{0}-{1}.csv' -f $k, $d.ToString('yyyy-MM-dd', $Inv))
+                if (Test-Path -LiteralPath $p) { try { Copy-Item -LiteralPath $p -Destination $stage -ErrorAction Stop } catch { } }
+            }
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = Join-Path $Outbox ($name + '.zip')
+        [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
+        [IO.File]::WriteAllText(([IO.Path]::ChangeExtension($zip, '.txt')), ($subject + "`r`n" + $body), $Utf8Bom)
+    } finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Log ('urgent letter: ' + $Kind + ' - ' + $What)
+    Send-Outbox
+    Save-State
+    $true
+}
+
+# Kernel-Power 41 written since the last look (at boot, before the monitor starts): mail what it was.
+function Test-CrashAlert {
+    $since = ConvertTo-Time ([string]$State.lastCrashCheck)
+    if (-not $since) { $since = if ($PrevLastSample) { $PrevLastSample } else { (Get-Date).AddHours(-1) } }
+    $now = Get-Date
+    $kp = @(Get-Ev @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $since.AddSeconds(1) } 20)
+    $State.lastCrashCheck = Format-Time $now
+    if (-not $kp.Count) { return }
+    $e6 = @(Get-Ev @{ LogName = 'System'; ProviderName = 'EventLog'; Id = 6008; StartTime = $since.AddMinutes(-5) } 20)
+    $list = Get-Crashes $kp $e6; $list = @($list)
+    if (-not $list.Count) { return }
+    $c = $list[-1]
+    $script:zoneFlat = [bool]$State.zoneFlat
+    $ctx = try { Get-CrashContext $c } catch { '' }
+    $lines = @('Ноутбук вимкнувся аварійно (без завершення роботи Windows).', $c.Text, '', $ctx)
+    if ($list.Count -gt 1) { $lines += ''; $lines += ('Таких вимкнень з {0}: {1}.' -f $since.ToString('dd.MM HH:mm', $Inv), $list.Count) }
+    $at = if ($c.LastAlive) { [datetime]$c.LastAlive } else { [datetime]$c.Boot }
+    [void](Send-Alert 'crash' ('аварійне вимкнення {0}' -f $at.ToString('dd.MM о HH:mm', $Inv)) $lines $at)
+}
+
+function Test-HeatAlerts {
+    if ($SensTail.Rows.Count -lt 3 -or (Test-AlertQuiet)) { return }
+    $run = Get-TailRun { param($r) $null -ne $r.C -and $r.C -ge $HotC }
+    if ($run -and $run.Sec -ge 60 -and (Test-AlertAllowed 'hot')) {
+        $lines = @(
+            ('Процесор тримається на {0} °C і вище вже {1} (до {2} °C){3}{4}.' -f $HotC, (Format-Dur $run.Sec), (F $run.CMax),
+                $(if ($null -ne $run.FAvg) { ', вентилятор {0} об/хв' -f (F $run.FAvg) } else { '' }), $(if ($null -ne $run.WAvg) { ', {0} Вт' -f (F $run.WAvg '0.#') } else { '' })),
+            '', 'Що це означає: на такій температурі процесор сам скидає частоту (ноутбук гальмує), а якщо й це не допомагає, ноутбук аварійно вимикається. Найчастіше причина — пил у радіаторі чи висохла термопаста, або закриті вентиляційні отвори (ноутбук на ковдрі чи на колінах).',
+            '', (Get-CrashContext ([pscustomobject]@{ Boot = (Get-Date).AddSeconds(1); LastAlive = (Get-Date) })))
+        [void](Send-Alert 'hot' ('процесор {0} °C понад хвилину' -f (F $run.CMax)) $lines (Get-Date))
+    }
+    $run = Get-TailRun { param($r) $null -ne $r.F -and $r.F -eq 0 -and $null -ne $r.C -and $r.C -gt 80 }
+    if ($run -and $run.Sec -ge 60 -and (Test-AlertAllowed 'fan')) {
+        $lines = @(
+            ('Вентилятор не крутиться вже {0}, а процесор гарячий: {1} °C.' -f (Format-Dur $run.Sec), (F $run.CMax)),
+            '', 'Що це означає: вентилятор мав би вже дути. Так буває, коли він забитий пилом, зламався чи відʼєднаний, або коли не працює датчик його обертів. Варто перевірити, чи чути вентилятор і чи йде тепле повітря з отвору збоку чи ззаду. Якщо ні — ноутбук краще не навантажувати до чистки чи ремонту.',
+            '', (Get-CrashContext ([pscustomobject]@{ Boot = (Get-Date).AddSeconds(1); LastAlive = (Get-Date) })))
+        [void](Send-Alert 'fan' ('вентилятор стоїть при {0} °C' -f (F $run.CMax)) $lines (Get-Date))
+    }
+}
+
+# Freezes seen by the watch thread a minute ago: a letter unless Windows was going to sleep or waking up then.
+function Test-FreezeAlerts {
+    $now = Get-Date
+    $due = @($PendingFreeze | Where-Object { $_.Due -le $now })
+    if (-not $due.Count) { return }
+    foreach ($x in $due) { [void]$PendingFreeze.Remove($x) }
+    if (Test-AlertQuiet) { return }
+    $real = New-Object Collections.Generic.List[object]
+    foreach ($x in $due) {
+        $sl = @(Get-Ev @{ LogName = 'System'; Id = 42, 107, 506, 507, 1; StartTime = $x.Start.AddSeconds(-120); EndTime = $x.Start.AddSeconds($x.Sec + 120) } 20 |
+            Where-Object { $_.ProviderName -match 'Kernel-Power|Power-Troubleshooter' })
+        if (-not $sl.Count) { $real.Add($x) }
+    }
+    if (-not $real.Count -or -not (Test-AlertAllowed 'freeze')) { return }
+    $x = @($real | Sort-Object Sec -Descending)[0]
+    $script:zoneFlat = [bool]$State.zoneFlat
+    $lines = @(
+        ('О {0} ноутбук повністю завис на {1}: не працювало ніщо, навіть сам монітор.{2}' -f $x.Start.ToString('HH:mm:ss', $Inv), (Format-Dur $x.Sec), $(if ($real.Count -gt 1) { ' Таких зависань за останні хвилини: {0}.' -f $real.Count } else { '' })),
+        '', 'Що це означає: так буває через драйвер (відео, Wi-Fi, диск), прошивку або перегрів. Якщо це повторюється, у щоденному звіті буде видно, що відбувалося перед кожним зависанням.',
+        '', (Get-CrashContext ([pscustomobject]@{ Boot = $x.Start; LastAlive = $x.Start })))
+    [void](Send-Alert 'freeze' ('ноутбук завис на {0}' -f (Format-Dur $x.Sec)) $lines $x.Start)
+}
+
+# ------------------------------------------------------------------ weekly cooling test
+# Once a week, while the laptop is on mains power and nobody has touched it for 20 minutes: 3 minutes of full load
+# on all threads at below-normal priority. It stops the moment someone moves the mouse or presses a key (checked
+# every second), if the laptop is unplugged or the one-off check starts. Watts at the start and in the last minute,
+# clock, CPU temperature and fan (sensor logger), ACPI zone and the Windows power mode go to selftest.csv; its time
+# goes to the one-off phases file as 'selftest', so the heat and idle-load verdicts leave it out.
+$SelfTest = $null
+$MeCpuSkip = 0.0
+$LastCpuPct = $null
+$SelfTestForced = $false
+
+function Test-SelfTestDue([double]$El) {
+    if ($SelfTest) { return $false }
+    if ($SelfTestNow) { return -not $script:SelfTestForced }
+    if ($Cfg.weeklyTest -eq $false -or $RunMinutes -gt 0 -or $ReportEveryMinutes -gt 0 -or $El -lt 600) { return $false }
+    $now = Get-Date
+    if ($now.Hour -lt 8 -or $now.Hour -ge 22) { return $false }   # no fan noise at night
+    $last = ConvertTo-Time ([string]$State.lastSelfTest)
+    if ($last -and ($now - $last).TotalDays -lt 7) { return $false }
+    $try = ConvertTo-Time ([string]$State.selfTestTry)
+    if ($try -and ($now - $try).TotalMinutes -lt 60) { return $false }
+    if ([HeatDiag.Native]::IdleSeconds() -lt 1200) { return $false }
+    if ([HeatDiag.Native]::PowerSource() -ne 'AC' -or [HeatDiag.Native]::BatterySaver()) { return $false }
+    if ($null -ne $LastCpuPct -and $LastCpuPct -ge 25) { return $false }   # something else is busy: the result would be off
+    if ($null -ne $Slow.Gpu.Max -and $Slow.Gpu.Max -ge 15) { return $false }   # a game or a video, even with no mouse or keys (a gamepad)
+    $es = [HeatDiag.Native]::ExecutionState()
+    if ($es -ge 0 -and ($es -band 2)) { return $false }   # a program keeps the screen on: someone is watching something
+    -not (Test-OneOffActive)
+}
+
+function Start-SelfTest {
+    $now = Get-Date
+    $Me.Refresh()
+    $script:SelfTestForced = $true
+    $script:SelfTest = @{ Start = $now; Stop = $null; Eval = $null; Status = ''; Sec = [math]::Max(10, $SelfTestSeconds); Mode = [string]$Slow.Mode
+        Idle0 = [HeatDiag.Native]::IdleSeconds(); Cpu0 = $Me.TotalProcessorTime.TotalSeconds; Pts = New-Object Collections.Generic.List[object]; LastOneOff = 0 }
+    if (-not $SelfTest.Mode) { $SelfTest.Mode = [HeatDiag.Native]::PowerMode() }
+    $State.selfTestTry = Format-Time $now
+    [HeatDiag.Stress]::Start($NLogical, 0)
+    Write-Log ('cooling test started: {0} threads, {1} s, power mode {2}' -f $NLogical, $SelfTest.Sec, $SelfTest.Mode)
+}
+
+# Called every second while the load runs: why to stop now, or '' to go on.
+function Get-SelfTestStop {
+    $st = $SelfTest
+    $now = Get-Date
+    $el = ($now - $st.Start).TotalSeconds
+    $st.Pts.Add(@($now, [HeatDiag.Stress]::CpuUnits()))
+    if ($st.Idle0 -ge 0 -and [HeatDiag.Native]::IdleSeconds() -lt $st.Idle0 + $el - 3) { return 'aborted: user' }   # -1: no input info (a service session)
+    if (-not $SelfTestNow -and [HeatDiag.Native]::PowerSource() -ne 'AC') { return 'aborted: power' }
+    if (Test-Path -LiteralPath $FlagStop) { return 'aborted: stop' }
+    if ($el - $st.LastOneOff -ge 5) { $st.LastOneOff = $el; if (Test-OneOffActive) { return 'aborted: oneoff' } }
+    if ($el -ge $st.Sec) { return 'ok' }
+    ''
+}
+
+function Stop-SelfTest([string]$Status) {
+    $st = $SelfTest
+    [HeatDiag.Stress]::Stop()
+    $st.Stop = Get-Date; $st.Status = $Status; $st.Eval = $st.Stop.AddSeconds(20)
+    $Me.Refresh()
+    $script:MeCpuSkip += [math]::Max(0, $Me.TotalProcessorTime.TotalSeconds - $st.Cpu0)
+    # the test and a minute of cooling down, as a phase of the one-off check: left out of the report's verdicts
+    Add-DataLines 'oneoff' @('Start', 'End', 'Phase', 'Run') $st.Start @(, @((Format-Time $st.Start), (Format-Time $st.Stop.AddSeconds(60)), 'selftest', ('selftest-' + $st.Start.ToString('yyyyMMdd-HHmmss', $Inv))))
+    Write-Log ('cooling test stopped: {0} after {1} s' -f $Status, [math]::Round(($st.Stop - $st.Start).TotalSeconds))
+}
+
+function Get-ColStat($Rows, [string]$Col, [datetime]$From, [datetime]$To) {
+    $a = Format-Time $From; $b = Format-Time $To
+    $sum = 0.0; $n = 0; $max = $null
+    foreach ($r in $Rows) {
+        $ts = [string]$r.Time
+        if ([string]::CompareOrdinal($ts, $a) -lt 0 -or [string]::CompareOrdinal($ts, $b) -gt 0) { continue }
+        $v = Get-Num $r.$Col
+        if ($null -eq $v) { continue }
+        $sum += $v; $n++
+        if ($null -eq $max -or $v -gt $max) { $max = $v }
+    }
+    @{ Avg = $(if ($n) { $sum / $n } else { $null }); Max = $max; N = $n }
+}
+
+# 20 s after the stop, when the sensor logger has written the last seconds: the numbers of the test into selftest.csv.
+function Save-SelfTestResult {
+    $st = $SelfTest
+    $script:SelfTest = $null
+    $a = $st.Start; $b = $st.Stop
+    $sec = ($b - $a).TotalSeconds
+    $sm = Import-Period 'samples' $a $b.AddSeconds(1) 'Time'
+    $se = Import-Period 'sensors' $a $b.AddSeconds(1) 'Time'
+    $firstA = $a.AddSeconds(5); $firstB = $a.AddSeconds(35); $lastA = if ($b.AddSeconds(-60) -gt $a.AddSeconds(5)) { $b.AddSeconds(-60) } else { $a.AddSeconds(5) }
+    $pick = { param($Col, $From, $To) $x = Get-ColStat $se $Col $From $To; if ($x.N) { $x } else { Get-ColStat $sm $Col $From $To } }
+    $w30 = (& $pick 'PkgW' $firstA $firstB).Avg
+    $wl = (& $pick 'PkgW' $lastA $b).Avg
+    $mhz = (Get-ColStat $sm 'FreqMHz' $lastA $b).Avg
+    if ($null -eq $mhz) { $mhz = (Get-ColStat $se 'CpuMHz' $lastA $b).Avg }
+    $cl = Get-ColStat $se 'CpuC' $lastA $b
+    $call = Get-ColStat $se 'CpuC' $a $b.AddSeconds(1)
+    $fan = (Get-ColStat $se 'FanRpm' $lastA $b).Avg
+    $zone = (Get-ColStat $sm 'ZoneC' $lastA $b).Max
+    $ups = $null
+    $pts = $st.Pts
+    if ($pts.Count -ge 10) {
+        $end = $pts[$pts.Count - 1]; $beg = $pts[0]
+        foreach ($q in $pts) { if (($end[0] - $q[0]).TotalSeconds -le 60) { $beg = $q; break } }
+        $dt = ($end[0] - $beg[0]).TotalSeconds
+        if ($dt -ge 5) { $ups = ($end[1] - $beg[1]) / $dt }
+    }
+    $cols = 'Time', 'Sec', 'Status', 'Mode', 'W30', 'WLast', 'MHz', 'CpuC', 'CpuCMax', 'FanRpm', 'ZoneC', 'UnitsSec', 'Threads'
+    $row = if ($st.Status -eq 'ok') { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $w30, $wl, $mhz, $cl.Avg, $call.Max, $fan, $zone, $ups, $NLogical) }
+        else { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $null, $null, $null, $null, $null, $null, $null, $null, $NLogical) }   # numbers of a cut-short test mean nothing
+    $line = (@($row | ForEach-Object { if ($_ -is [double]) { ([double]$_).ToString('0.#', $Inv) } else { ConvertTo-CsvField $_ } })) -join ','
+    try {
+        if (-not (Test-Path -LiteralPath $SelfTestPath)) { [IO.File]::WriteAllText($SelfTestPath, ($cols -join ',') + "`r`n", $Utf8Bom) }
+        [IO.File]::AppendAllText($SelfTestPath, $line + "`r`n", $Utf8Bom)
+    } catch { Write-Log ('cooling test: cannot write the result: ' + $_.Exception.Message) }
+    if ($st.Status -eq 'ok') { $State.lastSelfTest = Format-Time $a }
+    Write-Log ('cooling test result: ' + $line)
 }
 
 # ------------------------------------------------------------------ main
@@ -1218,6 +1723,7 @@ $LastNet = -1e9
 $LastCfg = $sw.Elapsed.TotalSeconds
 $LastSample = $null
 $LastLoop = $null
+$LastCrashCheck = -1e9
 # Updates: first check 3 min after the start, then every updateHours. Not in the test modes.
 $UpdOn = $HdLoaded -and -not $NoUpdate -and $RunMinutes -le 0 -and $ReportEveryMinutes -le 0
 $UpdEvery = 3600 * [math]::Max(1, [double]$Cfg.updateHours)
@@ -1247,6 +1753,7 @@ try {
                 $Slow.At = $el
             }
             $m = Get-Sample
+            $LastCpuPct = $m.CpuPct
             $idleSec = [HeatDiag.Native]::IdleSeconds()
             $isIdle = $idleSec -ge 300
             $top = @($m.Procs.GetEnumerator() | Where-Object { $_.Value.Cpu -ge 0.5 } | Sort-Object { $_.Value.Cpu } -Descending | Select-Object -First 3 |
@@ -1274,9 +1781,26 @@ try {
         }
         foreach ($e in [HeatDiag.Watch]::TakeEpisodes()) { Write-WatchEpisode $e }
 
+        # the weekly cooling test: start when due, write the result 20 s after the load stopped
+        try {
+            if ($SelfTest -and $SelfTest.Stop) { if ((Get-Date) -ge $SelfTest.Eval) { Save-SelfTestResult } }
+            elseif (Test-SelfTestDue $el) { Start-SelfTest }
+        } catch {
+            Write-Log ('cooling test failed: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber)
+            try { if ($SelfTest -and -not $SelfTest.Stop) { Stop-SelfTest 'aborted: error' } } catch { }
+            $SelfTest = $null
+        }
+        # urgent letters
+        try {
+            Update-SensorTail
+            if ($el -ge 60 -and $el - $LastCrashCheck -ge 1800) { $LastCrashCheck = $el; Test-CrashAlert }
+            Test-HeatAlerts
+            Test-FreezeAlerts
+        } catch { Write-Log ('urgent letters: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber) }
+
         if ($el - $LastNet -ge 300) { $LastNet = $el; try { Test-PoolConnections } catch { } }
         if ($el - $LastCfg -ge 300) { $LastCfg = $el; $Cfg = Read-MonitorConfig $ConfigPath }
-        if ($UpdOn -and $Cfg.autoUpdate -ne $false -and $el - $LastUpd -ge $UpdEvery) {
+        if ($UpdOn -and $Cfg.autoUpdate -ne $false -and $el - $LastUpd -ge $UpdEvery -and -not $SelfTest) {
             $LastUpd = $el
             $State.lastUpdateCheck = Format-Time (Get-Date)
             $State.lastUpdateError = ''
@@ -1290,7 +1814,7 @@ try {
         }
 
         $Me.Refresh()
-        $State.meCpuPct = [math]::Round(($Me.TotalProcessorTime.TotalSeconds - $MeCpu0) / [math]::Max(1, $el - $MeT0) / $NLogical * 100, 3)
+        $State.meCpuPct = [math]::Round([math]::Max(0, $Me.TotalProcessorTime.TotalSeconds - $MeCpu0 - $MeCpuSkip) / [math]::Max(1, $el - $MeT0) / $NLogical * 100, 3)
         $State.meMemMB = [math]::Round($Me.WorkingSet64 / 1MB)
 
         $reason = $null
@@ -1303,9 +1827,20 @@ try {
         $Next += $Interval
         $wait = $Next - $sw.Elapsed.TotalSeconds
         if ($wait -lt 0.5) { $Next = $sw.Elapsed.TotalSeconds + $Interval; $wait = $Interval }
-        Start-Sleep -Milliseconds ([int]($wait * 1000))
+        if ($SelfTest -and -not $SelfTest.Stop) {
+            # under the cooling test's load: look every second whether someone touched the laptop, stop at once if so
+            $until = $sw.Elapsed.TotalSeconds + $wait
+            while ($SelfTest -and -not $SelfTest.Stop -and $sw.Elapsed.TotalSeconds -lt $until - 0.05) {
+                Start-Sleep -Milliseconds ([int]([math]::Min(1.0, $until - $sw.Elapsed.TotalSeconds) * 1000))
+                $why = try { Get-SelfTestStop } catch { 'aborted: error' }
+                if ($why) { Stop-SelfTest $why }
+            }
+            $wait = $until - $sw.Elapsed.TotalSeconds
+        }
+        if ($wait -gt 0.05) { Start-Sleep -Milliseconds ([int]($wait * 1000)) }
     }
 } finally {
+    if ($SelfTest -and -not $SelfTest.Stop) { try { Stop-SelfTest 'aborted: stop' } catch { [HeatDiag.Stress]::Stop() } }
     [HeatDiag.Watch]::Stop()
     foreach ($e in [HeatDiag.Watch]::TakeEpisodes()) { Write-WatchEpisode $e }
     $State.running = $false

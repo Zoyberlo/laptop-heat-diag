@@ -130,6 +130,9 @@ function Get-HdMap([string]$Kind, [string]$NewDir) {
     switch ($Kind) {
         'monitor' {
             foreach ($f in 'monitor.ps1', 'mailer.ps1', 'HeatDiag.cs', 'update.ps1', 'tools\smartctl.exe', 'third_party\smartmontools-COPYING.txt') { $map[$f] = $f }
+            # shared code the monitor may need later goes under lib\: this list then needs no change
+            $lib = Join-Path $NewDir 'lib'
+            if (Test-Path -LiteralPath $lib) { foreach ($d in Get-ChildItem -LiteralPath $lib -Recurse -File) { $r = 'lib\' + $d.FullName.Substring($lib.Length).TrimStart('\'); $map[$r] = $r } }
         }
         'sensors' {
             # layout of C:\Program Files\HeatDiag, see sensors-setup.ps1

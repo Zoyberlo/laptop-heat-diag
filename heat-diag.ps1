@@ -109,23 +109,35 @@ Write-Host ''
 # ------------------------------------------------------------------ helpers
 $Notes = New-Object System.Collections.Generic.List[string]
 $StopAll = $false
+# Decoding of unexpected shutdowns and disk errors, shared with the monitor (mailer.ps1 is in every copy).
+$SharedOk = $false
+$SharedPath = Join-Path $PSScriptRoot 'mailer.ps1'
+if (Test-Path -LiteralPath $SharedPath) { try { . $SharedPath; $SharedOk = [bool](Get-Command Get-ShutdownInfo -ErrorAction SilentlyContinue) } catch { } }
 
 # Progress for ui.ps1: written to a temp file and moved over, so the window never reads half a file.
 $Status = @{ stage = 'snapshot'; step = ''; phaseSec = 0; phaseTotal = 0; sample = ''; extra = ''; run = $Run; zip = ''; findings = @(); security = @() }
 # Phase times for the background monitor, so its daily report does not take this run's own load (stress test,
 # Defender scan) for a problem. Written only into the monitor's data folder, and only if that folder exists.
 $OneOffDir = Join-Path $env:USERPROFILE 'HeatDiagMonitor\data'
-$OneOff = @{ Stage = 'snapshot'; Start = Get-Date; Run = (Get-Date).ToString('yyyyMMdd-HHmmss') }
+$OneOff = @{ Stage = 'snapshot'; Start = Get-Date; Run = (Get-Date).ToString('yyyyMMdd-HHmmss'); RunStart = Get-Date }
 function Save-OneOffPhase([datetime]$End) {
     if (-not (Test-Path -LiteralPath $OneOffDir) -or -not ('HeatDiag.SafeFile' -as [type])) { return }
     $f = Join-Path $OneOffDir ('oneoff-{0}.csv' -f $End.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture))
     $line = '{0},{1},{2},{3}' -f $OneOff.Start.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $End.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $OneOff.Stage, $OneOff.Run
     try { [HeatDiag.SafeFile]::Append($f, "Start,End,Phase,Run`r`n", $line + "`r`n") } catch { }
 }
+# While this check runs, the monitor holds back its urgent letters and its weekly cooling test: Start,End,Run rows in
+# oneoff-active.csv, End being the planned end at first and the real end when the check finishes.
+function Save-OneOffActive([datetime]$End) {
+    if (-not (Test-Path -LiteralPath $OneOffDir) -or -not ('HeatDiag.SafeFile' -as [type])) { return }
+    $line = '{0},{1},{2}' -f $OneOff.RunStart.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $End.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $OneOff.Run
+    try { [HeatDiag.SafeFile]::Append((Join-Path $OneOffDir 'oneoff-active.csv'), "Start,End,Run`r`n", $line + "`r`n") } catch { }
+}
 function Write-Status([hashtable]$Patch) {
     if ($Patch.ContainsKey('stage') -and [string]$Patch.stage -ne $OneOff.Stage) {
         $now = Get-Date
         Save-OneOffPhase $now
+        if ([string]$Patch.stage -eq 'done') { Save-OneOffActive $now }
         $OneOff.Stage = [string]$Patch.stage; $OneOff.Start = $now
     }
     if (-not $StatusFile) { return }
@@ -542,7 +554,7 @@ function Get-Events([hashtable]$Filter, [int]$Max = 2000) {
 }
 $EvKpp     = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; StartTime = $Since })
 $EvWhea    = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $Since })
-$EvSys     = @(Get-Events @{ LogName = 'System'; Id = 41, 6008, 1074, 1001, 4101, 129, 153, 7, 51, 2004, 12, 13; StartTime = $Since } 3000)
+$EvSys     = @(Get-Events @{ LogName = 'System'; Id = 41, 6008, 1074, 1001, 4101, 129, 153, 7, 11, 51, 2004, 12, 13; StartTime = $Since } 3000)
 # Only the real crash/hang records: other providers use the same ids for unrelated text (".NET Runtime" 1000 is
 # Windows' own telemetry, several lines long).
 $EvApp     = @(Get-Events @{ LogName = 'Application'; ProviderName = 'Application Error', 'Application Hang'; Id = 1000, 1002; StartTime = $Since })
@@ -1074,6 +1086,7 @@ $NativeOk = $false
 try {
     if (-not ('HeatDiag.PdhSampler' -as [type])) { Add-Type -TypeDefinition $PdhSource -ErrorAction Stop }
     $NativeOk = $true
+    Save-OneOffActive ((Get-Date).AddMinutes($Minutes + $StressMinutes + $CoolMinutes + 30))
 } catch { $Notes.Add('Не вдалося скомпілювати допоміжний код (заміри PDH, час бездіяльності): ' + $_.Exception.Message) }
 # Real CPU temperature and (ThinkPad) fan through LibreHardwareMonitor, only if the PawnIO driver is already
 # installed (the monitor tab installs it). This check never installs drivers itself.
@@ -1740,9 +1753,20 @@ $kp41    = @($EvSys | Where-Object { $_.Id -eq 41 -and $_.ProviderName -eq 'Micr
 $ev6008  = @($EvSys | Where-Object { $_.Id -eq 6008 })
 $bugchk  = @($EvSys | Where-Object { $_.Id -eq 1001 -and $_.ProviderName -match 'WER-SystemErrorReporting' })
 $tdr     = @($EvSys | Where-Object { $_.Id -eq 4101 })
-$stor    = @($EvSys | Where-Object { $_.Id -in 7, 51, 129, 153 -and $_.ProviderName -match 'disk|stor|nvme|iaStor|ahci|Ntfs' })
+# by provider: Kernel-Boot 153 and Hyper-V 129 are not disk events
+$stor    = @($EvSys | Where-Object { $_.Id -in 7, 11, 51, 129, 153 -and $_.ProviderName -match 'disk|stor|nvme|iaStor|ahci|amd_?sata|Ntfs' })
 $lowmem  = @($EvSys | Where-Object { $_.Id -eq 2004 })
 $boots   = @($EvSys | Where-Object { $_.Id -eq 12 -and $_.ProviderName -eq 'Microsoft-Windows-Kernel-General' })
+# unexpected shutdowns in plain words; disk errors with the disk they are about (model, bus)
+$Shutdowns = @(); $DiskGroups = @()
+if ($SharedOk) {
+    try { $Shutdowns = Get-Crashes $kp41 $ev6008; $Shutdowns = @($Shutdowns) } catch { $Notes.Add('Розбір аварійних вимкнень не вдався: ' + $_.Exception.Message) }
+    try {
+        $DiskNow = Get-DiskInventory; $DiskHist = Get-DiskHistory $Since.AddDays(-30)
+        Save-Csv $DiskHist 'disks_history.csv'
+        if ($stor.Count) { $DiskGroups = Get-DiskErrorGroups $stor $DiskNow $DiskHist; $DiskGroups = @($DiskGroups) }
+    } catch { $Notes.Add('Розбір помилок дисків не вдався: ' + $_.Exception.Message) }
+}
 $hangs   = @($EvApp | Where-Object { $_.Id -eq 1002 -and $_.ProviderName -eq 'Application Hang' })
 $crashes = @($EvApp | Where-Object { $_.Id -eq 1000 -and $_.ProviderName -eq 'Application Error' })
 # Program name of a crash/hang record (Properties[0]), on one line and short enough for the summary.
@@ -1992,7 +2016,10 @@ if ($BattDesign -and $BattFull) {
     $btxt = 'Батарея тримає {0}% заводської ємності ({1} з {2} мВт·год, циклів {3}).' -f [int]((1 - $wear) * 100), $BattFull, $BattDesign, $BattCycles
     if ($wear -ge 0.4) { Flag $btxt } else { Info $btxt }
 }
-if ($kp41.Count) { Flag ('Аварійні вимкнення (Kernel-Power 41): {0}, востаннє {1}. Сюди потрапляє і вимкнення кнопкою під час зависання, і вимкнення від перегріву.' -f $kp41.Count, (Get-LastTime $kp41)) }
+if ($Shutdowns.Count) {
+    if ($Shutdowns.Count -gt 1) { Flag ('Аварійних вимкнень за {0} дн.: {1}; останні нижче, усі в розділі журналів подій.' -f $EventDays, $Shutdowns.Count) }
+    foreach ($c in @($Shutdowns | Select-Object -Last 3)) { Flag ('Аварійне вимкнення. ' + $c.Text) }
+} elseif ($kp41.Count) { Flag ('Аварійні вимкнення (Kernel-Power 41): {0}, востаннє {1}. Сюди потрапляє і вимкнення кнопкою під час зависання, і вимкнення від перегріву.' -f $kp41.Count, (Get-LastTime $kp41)) }
 if ($bugchk.Count) { Flag ('Сині екрани (BugCheck): {0}, востаннє {1}.' -f $bugchk.Count, (Get-LastTime $bugchk)) }
 if ($EvWhea.Count) { Flag ('Апаратні помилки WHEA: {0}, востаннє {1}.' -f $EvWhea.Count, (Get-LastTime $EvWhea)) }
 if ($tdr.Count) { Flag ('Перезапуски відеодрайвера (4101): {0}, востаннє {1}.' -f $tdr.Count, (Get-LastTime $tdr)) }
@@ -2002,7 +2029,12 @@ if ($liveKe.Count) {
     if ($lkVideo -ge 3) { Flag ($lkText + ' Відеоядро не відповідало кілька разів: оновіть відеодрайвер; так буває і від перегріву відеоядра.') } else { Info $lkText }
 }
 if ($liveKeOld.Count -and $liveKeSent -ge 20) { Info ('Windows раз у раз повторно надсилає старі звіти про зависання драйверів, давніші за цей період (звітів: {0}, спроб у журналі: {1}): це не нові проблеми. Очищення диска («Очистити системні файли») прибирає цю чергу.' -f $liveKeOld.Count, $liveKeSent) }
-if ($stor.Count) { Flag ('Збої дисків (тайм-аути, перезапуски, погані блоки): {0}, востаннє {1}.' -f $stor.Count, (Get-LastTime $stor)) }
+if ($DiskGroups.Count) {
+    foreach ($g in $DiskGroups) {
+        if ($g.Removable) { Info ('Збої знімного накопичувача: {0}. Це не внутрішній диск ноутбука: ноутбуку такі збої не шкодять, але програма, запущена з нього, може зависнути.' -f (Format-DiskErrorGroup $g)) }
+        else { Flag ('Збої диска: {0}.' -f (Format-DiskErrorGroup $g)) }
+    }
+} elseif ($stor.Count) { Flag ('Збої дисків (тайм-аути, перезапуски, погані блоки): {0}, востаннє {1}.' -f $stor.Count, (Get-LastTime $stor)) }
 if ($lowmem.Count) { Flag ('Попередження про брак памʼяті (Resource-Exhaustion 2004): {0}.' -f $lowmem.Count) }
 if ($hangs.Count) { Info ('Зависання програм: {0} ({1}).' -f $hangs.Count, $hangTop) }
 if ($BadDevices.Count) { Flag ('Пристрої з проблемою драйвера: {0} (коди в problem_devices.txt).' -f (($BadDevices | ForEach-Object { $_.Name }) -join '; ')) }
@@ -2104,11 +2136,13 @@ $L.Add("=== Журнали подій за останні $EventDays дн. ===")
 $L.Add(('Обмеження частоти прошивкою (Kernel-Processor-Power 37): {0}  востаннє {1}' -f $kpp37.Count, (Get-LastTime $kpp37)))
 $L.Add(('Тепловий журнал (Kernel-Power/Thermal-Operational)     : {0}  {1}' -f $EvThermal.Count, $thermTop))
 $L.Add(('Аварійні вимкнення (Kernel-Power 41) / 6008            : {0} / {1}  востаннє {2}' -f $kp41.Count, $ev6008.Count, (Get-LastTime $kp41)))
+foreach ($c in $Shutdowns) { $L.Add(('  {0}  {1}' -f (Format-When $c.Boot), $c.Text)) }
 $L.Add(('Сині екрани (BugCheck)                                 : {0}' -f $bugchk.Count))
 $L.Add(('Апаратні помилки WHEA                                  : {0}' -f $EvWhea.Count))
 $L.Add(('Перезапуски відеодрайвера 4101 / LiveKernelEvent       : {0} / {1} нових{2}' -f $tdr.Count, $liveKe.Count, $(if ($liveKe.Count) { ' (' + (Get-LkeText $liveKe) + ')' } else { '' })))
 if ($liveKeOld.Count) { $L.Add(('  старі звіти, які Windows надсилає повторно           : звітів {0}, спроб {1}' -f $liveKeOld.Count, $liveKeSent)) }
 $L.Add(('Збої дисків (тайм-аути, перезапуски, погані блоки)     : {0}' -f $stor.Count))
+foreach ($g in $DiskGroups) { $L.Add('  ' + (Format-DiskErrorGroup $g)) }
 $L.Add(('Попередження про брак памʼяті                          : {0}' -f $lowmem.Count))
 $L.Add(('Зависання програм (1002)                               : {0}  {1}' -f $hangs.Count, $hangTop))
 $L.Add(('Аварійні завершення програм (1000)                     : {0}  {1}' -f $crashes.Count, $crashTop))

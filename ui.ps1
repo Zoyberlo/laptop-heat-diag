@@ -709,6 +709,28 @@ $XamlText = @'
             </Grid>
           </StackPanel>
         </Border>
+        <TextBlock Text="Що ще робить монітор" FontSize="14" FontWeight="SemiBold" Margin="2,18,0,8"/>
+        <Border Style="{StaticResource Card}" Padding="20,4">
+          <StackPanel>
+            <Grid Margin="0,10">
+              <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                <TextBlock Text="Термінові листи" Style="{StaticResource RowTitle}"/>
+                <TextBlock Text="Одразу, не чекаючи щоденного звіту: аварійне вимкнення, процесор 95 °C і вище понад хвилину, вентилятор стоїть при гарячому процесорі, повне зависання системи. Не частіше разу на 6 год для кожного виду й не більше 4 на день." Style="{StaticResource Hint}"/>
+              </StackPanel>
+              <ToggleButton x:Name="MonAlerts" Grid.Column="1" Style="{StaticResource Switch}" VerticalAlignment="Center"/>
+            </Grid>
+            <Border Style="{StaticResource Sep}"/>
+            <Grid Margin="0,10">
+              <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                <TextBlock Text="Тест охолодження раз на тиждень" Style="{StaticResource RowTitle}"/>
+                <TextBlock Text="3 хв повного навантаження, коли ноутбук від мережі й ним 20 хв не користуються (з 8:00 до 22:00). Зупиняється, щойно хтось торкнеться миші чи клавіатури. Результат і порівняння з минулими тижнями — у щоденному звіті." Style="{StaticResource Hint}"/>
+              </StackPanel>
+              <ToggleButton x:Name="MonWeekly" Grid.Column="1" Style="{StaticResource Switch}" VerticalAlignment="Center"/>
+            </Grid>
+          </StackPanel>
+        </Border>
         <TextBlock x:Name="MonMsg" TextWrapping="Wrap" FontSize="13" Margin="0,12,0,0" Visibility="Collapsed"/>
         <Grid Margin="0,14,0,0">
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
@@ -1228,6 +1250,20 @@ $ui.MonFrom.Text = [string]$mc.smtpUser
 $MonHour = [int]$mc.reportHour
 function Set-MonHour([int]$H) { $script:MonHour = ($H + 24) % 24; $ui.MonHourVal.Text = '{0:00}:00' -f $script:MonHour }
 Set-MonHour $MonHour
+$ui.MonAlerts.IsChecked = $mc.alerts -ne $false
+$ui.MonWeekly.IsChecked = $mc.weeklyTest -ne $false
+# a switch takes effect at once for a monitor that is set up (it rereads its settings every 5 min)
+foreach ($sw in $ui.MonAlerts, $ui.MonWeekly) {
+    $sw.Add_Click({
+        if (-not (Test-Path -LiteralPath $MonCfgPath)) { return }
+        try {
+            $c = Read-MonitorConfig $MonCfgPath
+            $c.alerts = [bool]$ui.MonAlerts.IsChecked; $c.weeklyTest = [bool]$ui.MonWeekly.IsChecked
+            Save-MonitorConfig $MonCfgPath $c
+            Set-MonMsg 'Збережено. Монітор підхопить це за кілька хвилин.'
+        } catch { Set-MonMsg ('Не вдалося зберегти налаштування: ' + $_.Exception.Message) 'err' }
+    })
+}
 $ui.MonHourMinus.Add_Click({ Set-MonHour ($script:MonHour - 1) })
 $ui.MonHourPlus.Add_Click({ Set-MonHour ($script:MonHour + 1) })
 foreach ($h in $ui.MonPassLink, $ui.Help2sv, $ui.HelpApp) {
@@ -1611,6 +1647,8 @@ function Install-Monitor {
             if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $MonApp $f) -Force -ErrorAction Stop }
             elseif ($f -eq 'version.txt') { Remove-Item -LiteralPath (Join-Path $MonApp $f) -Force -ErrorAction SilentlyContinue }   # not from a release: 0.0
         }
+        $lib = Join-Path $PSScriptRoot 'lib'
+        if (Test-Path -LiteralPath $lib) { Copy-Item -LiteralPath $lib -Destination $MonApp -Recurse -Force -ErrorAction Stop }
     } catch { Set-MonMsg ('Не вдалося скопіювати програму: ' + $_.Exception.Message) 'err'; return $false }
     Set-MonMsg 'Налаштовую автозапуск…' 'info'
     Wait-UiMs 50
@@ -1663,6 +1701,7 @@ $ui.MonOn.Add_Click({
         $cfg = Read-MonitorConfig $MonCfgPath
         $fromChanged = [string]$cfg.smtpUser -ne $from
         $cfg.mailTo = $to; $cfg.smtpUser = $from; $cfg.reportHour = $script:MonHour
+        $cfg.alerts = [bool]$ui.MonAlerts.IsChecked; $cfg.weeklyTest = [bool]$ui.MonWeekly.IsChecked
         # this folder is updated together with the monitor (not when run straight from a zip in %TEMP%)
         if ($PSScriptRoot -notlike (Join-Path $env:TEMP '*')) { $cfg.programDir = $PSScriptRoot }
         Save-MonitorConfig $MonCfgPath $cfg
@@ -1675,7 +1714,7 @@ $ui.MonOn.Add_Click({
         if (Install-Monitor) {
             if (Wait-MonAlive) { Set-MonMsg 'Моніторинг запущено.' } else { Set-MonMsg (Get-MonFailText) 'err' }
         }
-    } else { Set-MonMsg 'Збережено. Новий час звіту монітор підхопить за кілька хвилин.' }
+    } else { Set-MonMsg 'Збережено. Монітор підхопить зміни за кілька хвилин.' }
     Update-MonView
 })
 
