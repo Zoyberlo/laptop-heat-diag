@@ -1080,6 +1080,7 @@ $C = [ordered]@{
     ProcId    = '\Process(*)\ID Process'
     ProcCpu   = '\Process(*)\% Processor Time'
     ProcIo    = '\Process(*)\IO Data Bytes/sec'
+    ProcWr    = '\Process(*)\IO Write Bytes/sec'
 }
 
 $NativeOk = $false
@@ -1256,11 +1257,12 @@ function Get-PdhMetrics {
     if ($g -and $g.Names.Length) { $m.Gpu = Measure-Gpu $g.Names $g.Values }
     if ($g) { try { $m.Gpus = [HeatDiag.Gpus]::Measure($g.Names, $g.Values, $true) } catch { } }
 
-    $ids = Read-Series 'ProcId'; $cpu = Read-Series 'ProcCpu'; $io = Read-Series 'ProcIo'
+    $ids = Read-Series 'ProcId'; $cpu = Read-Series 'ProcCpu'; $io = Read-Series 'ProcIo'; $wr = Read-Series 'ProcWr'
     $list = New-Object System.Collections.Generic.List[object]
     if ($cpu) {
         $nIds = if ($ids) { $ids.Names.Length } else { 0 }
         $nIo = if ($io) { $io.Names.Length } else { 0 }
+        $nWr = if ($wr) { $wr.Names.Length } else { 0 }
         for ($i = 0; $i -lt $cpu.Names.Length; $i++) {
             $n = $cpu.Names[$i]
             if ($n -eq '_Total' -or $n -eq 'Idle') { continue }
@@ -1268,10 +1270,12 @@ function Get-PdhMetrics {
             if ([double]::IsNaN($c)) { $c = 0 }
             $o = 0
             if ($i -lt $nIo -and $io.Names[$i] -eq $n -and -not [double]::IsNaN($io.Values[$i])) { $o = $io.Values[$i] }
+            $w = 0
+            if ($i -lt $nWr -and $wr.Names[$i] -eq $n -and -not [double]::IsNaN($wr.Values[$i])) { $w = $wr.Values[$i] }
             if ($c -lt 0.1 -and $o -lt 100KB) { continue }
             $procId = -1
             if ($i -lt $nIds -and $ids.Names[$i] -eq $n -and -not [double]::IsNaN($ids.Values[$i])) { $procId = [int]$ids.Values[$i] }
-            $list.Add([pscustomobject]@{ Pid = $procId; Name = $n; Cpu = $c / $NLogical; IoMBs = $o / 1MB })
+            $list.Add([pscustomobject]@{ Pid = $procId; Name = $n; Cpu = $c / $NLogical; IoMBs = $o / 1MB; WrMBs = $w / 1MB })
         }
     }
     $m.Procs = $list
@@ -1326,6 +1330,7 @@ function Get-WmiMetrics {
             Name = ([string]$p.Name -replace '\.exe$', '')
             T    = [double]$p.KernelModeTime + [double]$p.UserModeTime
             Io   = [double]$p.ReadTransferCount + [double]$p.WriteTransferCount
+            Wr   = [double]$p.WriteTransferCount
         }
     }
     $list = New-Object System.Collections.Generic.List[object]
@@ -1336,8 +1341,9 @@ function Get-WmiMetrics {
             if (-not $b -or $b.Name -ne $a.Name) { continue }
             $c = ($a.T - $b.T) / $dt * 100 / $NLogical
             $io = ($a.Io - $b.Io) / ($dt / 1e7) / 1MB
+            $wrs = ($a.Wr - $b.Wr) / ($dt / 1e7) / 1MB
             if ($c -lt 0.03 -and $io -lt 0.1) { continue }
-            $list.Add([pscustomobject]@{ Pid = $k; Name = $a.Name; Cpu = [math]::Max(0, $c); IoMBs = [math]::Max(0, $io) })
+            $list.Add([pscustomobject]@{ Pid = $k; Name = $a.Name; Cpu = [math]::Max(0, $c); IoMBs = [math]::Max(0, $io); WrMBs = [math]::Max(0, $wrs) })
         }
     }
     $script:WmiPrev = $cur
@@ -1598,9 +1604,9 @@ while ($true) {
     $row | Export-Csv -Path $SamplesCsv -NoTypeInformation -Encoding UTF8 -Append
     $Rows.Add($row)
 
-    $heavy = @($m.Procs | Where-Object { $_.Cpu -ge 2 -or $_.IoMBs -ge 1 })
+    $heavy = @($m.Procs | Where-Object { $_.Cpu -ge 2 -or $_.IoMBs -ge 1 -or $_.WrMBs -ge 0.05 })
     if ($heavy.Count) {
-        $heavy | ForEach-Object { [pscustomobject]@{ Time = $row.Time; Phase = $Phase; Name = $_.Name; Pid = $_.Pid; CpuPct = Num $_.Cpu 1; IoMBs = Num $_.IoMBs 2 } } |
+        $heavy | ForEach-Object { [pscustomobject]@{ Time = $row.Time; Phase = $Phase; Name = $_.Name; Pid = $_.Pid; CpuPct = Num $_.Cpu 1; IoMBs = Num $_.IoMBs 2; WrMBs = Num $_.WrMBs 2 } } |
             Export-Csv -Path $ProcCsv -NoTypeInformation -Encoding UTF8 -Append
     }
 
@@ -1609,9 +1615,10 @@ while ($true) {
     $TotalWeight += $gap
     foreach ($p in $m.Procs) {
         $a = $Agg[$p.Name]
-        if (-not $a) { $a = @{ CpuSum = 0.0; CpuMax = 0.0; IoSum = 0.0; Pids = @{} }; $Agg[$p.Name] = $a }
+        if (-not $a) { $a = @{ CpuSum = 0.0; CpuMax = 0.0; IoSum = 0.0; WrSum = 0.0; Pids = @{} }; $Agg[$p.Name] = $a }
         $a.CpuSum += $p.Cpu * $gap
         $a.IoSum += $p.IoMBs * $gap
+        $a.WrSum += [double]$p.WrMBs * $gap
         if ($p.Cpu -gt $a.CpuMax) { $a.CpuMax = $p.Cpu }
         $a.Pids[$p.Pid] = 1
         $k = '{0}|{1}' -f $p.Pid, $p.Name
@@ -1827,12 +1834,14 @@ if ($TotalWeight -gt 0) {
             AvgCpu    = $_.Value.CpuSum / $TotalWeight
             MaxCpu    = $_.Value.CpuMax
             AvgIoMBs  = $_.Value.IoSum / $TotalWeight
+            AvgWrMBs  = $_.Value.WrSum / $TotalWeight
+            WrMB      = $_.Value.WrSum   # MB (binary) written in the observation
             Instances = $_.Value.Pids.Count
             Info      = $InfoByName[([string]$_.Key).ToLower()]
         }
     } | Sort-Object AvgCpu -Descending)
 }
-Save-Csv ($TopAgg | Select-Object Name, @{ n = 'AvgCpuPct'; e = { Num $_.AvgCpu 2 } }, @{ n = 'MaxCpuPct'; e = { Num $_.MaxCpu 1 } }, @{ n = 'AvgIoMBs'; e = { Num $_.AvgIoMBs 2 } }, Instances, Info) 'processes_summary.csv'
+Save-Csv ($TopAgg | Select-Object Name, @{ n = 'AvgCpuPct'; e = { Num $_.AvgCpu 2 } }, @{ n = 'MaxCpuPct'; e = { Num $_.MaxCpu 1 } }, @{ n = 'AvgIoMBs'; e = { Num $_.AvgIoMBs 2 } }, @{ n = 'AvgWrMBs'; e = { Num $_.AvgWrMBs 3 } }, Instances, Info) 'processes_summary.csv'
 $TopPid = @()
 if ($TotalWeight -gt 0) {
     $TopPid = @($AggPid.Values | ForEach-Object { [pscustomobject]@{ Pid = $_.Pid; Name = $_.Name; AvgCpu = $_.CpuSum / $TotalWeight } } | Sort-Object AvgCpu -Descending | Select-Object -First 10)
@@ -1937,7 +1946,7 @@ $CritBits = [ordered]@{ 1 = 'резерв вільних блоків нижче
 foreach ($s in $Smart) {
     $nm = if ($s.Model) { $s.Model } else { $s.Device }
     if ($s.Passed -eq $false) { Flag ('SMART: {0} повідомляє про НЕСПРАВНІСТЬ. Негайно скопіюйте з нього дані.' -f $nm) }
-    if ([int]$s.CriticalWarning -gt 0) { Flag ('Критичне попередження SMART на {0}: {1}.' -f $nm, (($CritBits.Keys | Where-Object { [int]$s.CriticalWarning -band $_ } | ForEach-Object { $CritBits[$_] }) -join ', ')) }
+    if ([int]$s.CriticalWarning -gt 0) { Flag ('Критичне попередження SMART на {0}: {1}.' -f $nm, (($CritBits.Keys | Where-Object { [int]$s.CriticalWarning -band $_ } | ForEach-Object { $CritBits[[object]$_] }) -join ', ')) }   # [object]: an int would index by position
     if ($s.MediaErrors -gt 0) { Flag ('{0}: помилок носія {1} (дані, які диск не зміг прочитати).' -f $nm, $s.MediaErrors) }
     if ($s.UsedPct -ge 80) { Flag ('{0} вичерпав {1}% свого ресурсу запису.' -f $nm, $s.UsedPct) }
     if ($null -ne $s.SparePct -and $null -ne $s.SpareThreshPct -and $s.SparePct -le $s.SpareThreshPct + 10) { Flag ('{0}: резервних блоків {1}% (межа {2}%).' -f $nm, $s.SparePct, $s.SpareThreshPct) }
@@ -1985,7 +1994,11 @@ foreach ($r in $DiskRel) {
     if ($r.ReadErrorsUncorrected -gt 0 -or $r.WriteErrorsUncorrected -gt 0) { Flag ('Диск {0} має невиправлені помилки читання/запису ({1}/{2}).' -f $r.DeviceId, $r.ReadErrorsUncorrected, $r.WriteErrorsUncorrected) }
 }
 $sysVol = $Vols | Where-Object { "$($_.DriveLetter)" -eq $env:SystemDrive.TrimEnd(':') } | Select-Object -First 1
-if ($sysVol -and $sysVol.SizeGB -gt 0 -and ($sysVol.FreeGB -lt 10 -or $sysVol.FreeGB / $sysVol.SizeGB -lt 0.1)) { Flag ('Системний диск майже заповнений: вільно {0} ГБ з {1} ГБ.' -f $sysVol.FreeGB, $sysVol.SizeGB) }
+$lowSpace = { param($v) if ($SharedOk) { Test-LowSpace ([double]$v.FreeGB) ([double]$v.SizeGB) } else { $v.FreeGB -lt 10 -or $v.FreeGB / $v.SizeGB -lt 0.1 } }
+if ($sysVol -and $sysVol.SizeGB -gt 0 -and (& $lowSpace $sysVol)) { Flag ('Системний диск {0}: майже заповнений: вільно {1} ГБ з {2} ГБ. Коли диск, з якого працює Windows, майже повний, вона гальмує й може зависати: їй ніде тримати файл підкачки, тимчасові файли й оновлення. Звільніть місце: «Параметри» → «Система» → «Памʼять».' -f $sysVol.DriveLetter, $sysVol.FreeGB, $sysVol.SizeGB) }
+foreach ($v in @($Vols | Where-Object { $_ -ne $sysVol -and "$($_.DriveType)" -eq 'Fixed' -and $_.SizeGB -ge 1 })) {
+    if (& $lowSpace $v) { Info ('Диск {0}: майже заповнений: вільно {1} ГБ з {2} ГБ. На швидкість Windows це не впливає, але нові файли туди скоро не влізуть.' -f $v.DriveLetter, $v.FreeGB, $v.SizeGB) }
+}
 if ($sMem -and $sMem.Min -lt 500) { Flag ('Вільна памʼять падала до {0} МБ.' -f (S $sMem Min)) }
 if ($sCommit -and $sCommit.Max -ge 90) { Flag ('Виділена памʼять доходила до {0}% від межі.' -f (S $sCommit Max)) }
 if ($sReads -and $sReads.Avg -ge 50) { Flag ('Багато підкачки: у середньому {0} читань сторінок з диска за секунду (максимум {1}): бракує памʼяті.' -f (S $sReads Avg), (S $sReads Max)) }
@@ -2121,8 +2134,16 @@ foreach ($p in ($TopAgg | Select-Object -First 15)) {
     $L.Add(('{0,7}%  макс {1,6}%  диск/мережа {2,6} МБ/с  x{3,-3} {4,-28} {5}{6}' -f (Num $p.AvgCpu 2), (Num $p.MaxCpu 1), (Num $p.AvgIoMBs 2), $p.Instances, $p.Name, $p.Info, $sigMark))
 }
 $L.Add('')
-$L.Add('=== Процеси за обміном з диском і мережею ===')
-foreach ($p in ($TopAgg | Sort-Object AvgIoMBs -Descending | Select-Object -First 8)) {
+$L.Add('=== Хто писав на диск під час спостереження (лічильники Windows: разом із pipes і частиною мережі, тож це оцінка) ===')
+$wrTop = @($TopAgg | Where-Object { $_.WrMB -ge 1 } | Sort-Object WrMB -Descending | Select-Object -First 8)
+foreach ($p in $wrTop) {
+    $wb = $p.WrMB * 1MB
+    $L.Add(('{0,9}  у середньому {1,6} МБ/с запису, {2,6} МБ/с читання й запису разом  {3,-28} {4}' -f $(if ($wb -ge 1e9) { '{0} ГБ' -f (Num ($wb / 1e9) 1) } else { '{0} МБ' -f (Num ($wb / 1e6) 0) }), (Num $p.AvgWrMBs 2), (Num $p.AvgIoMBs 2), $p.Name, $p.Info))
+}
+if (-not $wrTop.Count) { $L.Add('  Жодна програма не записала й 1 МБ.') }
+$L.Add('')
+$L.Add('=== Процеси за обміном з диском і мережею (читання й запис разом) ===')
+foreach ($p in ($TopAgg | Sort-Object AvgIoMBs -Descending | Select-Object -First 5)) {
     $L.Add(('{0,7} МБ/с  процесор {1,6}%  {2,-28} {3}' -f (Num $p.AvgIoMBs 2), (Num $p.AvgCpu 2), $p.Name, $p.Info))
 }
 $L.Add('')

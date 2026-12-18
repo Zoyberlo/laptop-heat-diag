@@ -1,6 +1,7 @@
 ﻿# Smoke test of the background monitor: 1.5 minutes of samples every 5 s, one report built into the outbox
 # (nothing is sent, no update check), no sampling or report errors in the log. The weekly cooling test runs at once
-# for 15 s (it stops early if someone uses the PC: then its row says so).
+# for 15 s (it stops early if someone uses the PC: then its row says so). Disk: writes per process, free space of the
+# system drive, and the hourly SSD log (written a minute after the start, where smartctl reads a drive).
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $base = Join-Path ([IO.Path]::GetTempPath()) ('hd-monitor-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -14,7 +15,7 @@ try {
     $fail = @()
     if ($p.ExitCode -ne 0) { $fail += "monitor exit code $($p.ExitCode)" }
     if ($logText -notmatch 'started: pid') { $fail += 'the monitor did not start' }
-    if ($logText -match 'sample failed|report failed|write failed|cooling test failed|urgent letters:') { $fail += 'errors in monitor.log' }
+    if ($logText -match 'sample failed|report failed|write failed|cooling test failed|urgent letters:|disk log failed') { $fail += 'errors in monitor.log' }
     if ($logText -notmatch 'cooling test result: ') { $fail += 'no cooling test result in monitor.log' }
     $zip = @(Get-ChildItem -LiteralPath (Join-Path $base 'reports') -Recurse -Filter 'report-*.zip' -ErrorAction SilentlyContinue)
     if (-not $zip.Count) { $fail += 'no report zip was built' }
@@ -26,6 +27,17 @@ try {
     } else { $fail += 'no report text' }
     $rows = @(Get-ChildItem -LiteralPath (Join-Path $base 'data') -Filter 'samples-*.csv' -ErrorAction SilentlyContinue | ForEach-Object { Import-Csv -LiteralPath $_.FullName })
     if ($rows.Count -lt 8) { $fail += "only $($rows.Count) samples in 1.5 min" }
+    $free = @($rows | Where-Object { $_.SysFreeGB })
+    if (-not $free.Count) { $fail += 'no free space of the system drive in the samples' } else { Write-Host ('free space: ' + $free[0].SysFreeGB + ' of ' + $free[0].SysSizeGB + ' GB') }
+    if (-not @($rows | Where-Object { $_.DiskWrMBs -ne '' -and $null -ne $_.DiskWrMBs }).Count) { $fail += 'no disk writes in the samples' }
+    $ph = Get-ChildItem -LiteralPath (Join-Path $base 'data') -Filter 'procs-*.csv' | Select-Object -First 1
+    if (-not $ph -or ([IO.File]::ReadAllLines($ph.FullName)[0] -notmatch ',WrMBs$')) { $fail += 'procs files have no WrMBs column' }
+    $dk = @(Get-ChildItem -LiteralPath (Join-Path $base 'data') -Filter 'disk-*.csv' -ErrorAction SilentlyContinue | ForEach-Object { Import-Csv -LiteralPath $_.FullName })
+    if ($dk.Count) {
+        foreach ($d in $dk) { Write-Host ('SSD log: ' + ($d.PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ') }
+        if (@($dk | Where-Object { -not $_.Model -or -not $_.Serial }).Count) { $fail += 'SSD log rows without model or serial' }
+        if ($txt.Count -and -not $report.Contains('ДИСКИ (запис, знос і вільне місце)')) { $fail += 'SSD log written but the report has no disk section' }
+    } else { Write-Host 'no SSD log: smartctl reads no drive here' }
     $st = @(Import-Csv -LiteralPath (Join-Path $base 'data\selftest.csv') -ErrorAction SilentlyContinue)
     if (-not $st.Count -or $st[0].Status -notmatch '^(ok|aborted: user)$') { $fail += 'no cooling test row' } else { Write-Host ('cooling test: ' + ($st[0].PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ') }
     $oo = @(Get-ChildItem -LiteralPath (Join-Path $base 'data') -Filter 'oneoff-2*.csv' | ForEach-Object { Import-Csv -LiteralPath $_.FullName } | Where-Object { $_.Phase -eq 'selftest' })

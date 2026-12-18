@@ -21,7 +21,7 @@ function Get-MonitorDefaults {
         autoUpdate  = $true     # update.ps1: signed releases from GitHub
         updateHours = 6
         programDir  = ''        # the unpacked program folder (run.cmd, ui.ps1): updated together with the monitor
-        alerts      = $true     # urgent letters at once: unexpected shutdown, CPU 95+ °C, fan stopped while hot, full freeze
+        alerts      = $true     # urgent letters at once: unexpected shutdown, CPU 95+ °C, fan stopped while hot, full freeze, heavy disk writes, SSD trouble, C: almost full
         weeklyTest  = $true     # a 3-minute cooling test once a week while nobody uses the laptop
     }
     $local = Join-Path $MailerDir 'defaults.local.json'
@@ -477,3 +477,62 @@ function Format-DiskErrorGroup($G) {
     $what = (@($G.Ids.Keys | Sort-Object | ForEach-Object { '{0} (подія {1}){2}' -f (Get-DiskEventWhat $_), $_, $(if ($G.Ids[$_] -gt 1) { ' ×' + $G.Ids[$_] } else { '' }) })) -join ', '
     '{0} — {1}, востаннє {2}' -f $G.Label, $what, $G.Last.ToString('dd.MM HH:mm')
 }
+
+# ---- SSD health and free space (monitor and one-off check)
+# One drive's health from smartctl -i -A -j: lifetime writes and reads in decimal GB (the unit of an SSD's TBW),
+# wear, spare blocks, media errors, critical warning, unsafe shutdowns. NVMe: the drive's health log, in data units
+# of 512,000 bytes. SATA: attributes 241/242 when their unit is known, a wear attribute whose normalised value counts
+# down from 100, reallocated + uncorrectable sectors as media errors. $null for anything else (a USB stick).
+function ConvertFrom-SmartJson($O, [string]$Dev = '') {
+    if (-not $O) { return $null }
+    $r = [ordered]@{ Model = ([string]$O.model_name).Trim(); Serial = ([string]$O.serial_number).Trim(); Bus = ''; WrittenGB = $null; ReadGB = $null
+        WearPct = $null; SparePct = $null; MediaErrors = $null; CriticalWarning = $null; UnsafeShutdowns = $null; PowerOnHours = $null; TempC = $null; Passed = $null; Dev = $Dev }
+    if ($O.power_on_time -and $null -ne $O.power_on_time.hours) { $r.PowerOnHours = [double]$O.power_on_time.hours }
+    if ($O.temperature -and $null -ne $O.temperature.current) { $r.TempC = [double]$O.temperature.current }
+    if ($O.smart_status -and $null -ne $O.smart_status.passed) { $r.Passed = [bool]$O.smart_status.passed }
+    $h = $O.nvme_smart_health_information_log
+    if ($h) {
+        $r.Bus = 'NVMe'
+        if ($null -ne $h.data_units_written) { $r.WrittenGB = [double]$h.data_units_written * 512000 / 1e9 }
+        if ($null -ne $h.data_units_read) { $r.ReadGB = [double]$h.data_units_read * 512000 / 1e9 }
+        foreach ($k in @(@('WearPct', 'percentage_used'), @('SparePct', 'available_spare'), @('MediaErrors', 'media_errors'), @('CriticalWarning', 'critical_warning'), @('UnsafeShutdowns', 'unsafe_shutdowns'))) {
+            if ($null -ne $h.($k[1])) { $r[$k[0]] = [double]$h.($k[1]) }
+        }
+        if ($null -eq $r.PowerOnHours -and $null -ne $h.power_on_hours) { $r.PowerOnHours = [double]$h.power_on_hours }
+    } elseif ($O.ata_smart_attributes) {
+        $r.Bus = 'SATA'
+        $bs = if ([double]$O.logical_block_size -gt 0) { [double]$O.logical_block_size } else { 512.0 }
+        $unit = { param([string]$Name) if ($Name -match 'LBA') { $bs } elseif ($Name -match '32MiB') { 32MB } elseif ($Name -match 'GiB') { 1GB } elseif ($Name -match 'GB') { 1e9 } else { $null } }
+        foreach ($a in @($O.ata_smart_attributes.table)) {
+            $raw = [double]$a.raw.value
+            switch ([int]$a.id) {
+                241 { $u = & $unit ([string]$a.name); if ($u) { $r.WrittenGB = $raw * $u / 1e9 } }
+                242 { $u = & $unit ([string]$a.name); if ($u) { $r.ReadGB = $raw * $u / 1e9 } }
+                { $_ -in 177, 202, 231, 233 } { if ($null -eq $r.WearPct -and $null -ne $a.value) { $r.WearPct = [double][math]::Max(0, 100 - [int]$a.value) } }
+                { $_ -in 5, 187, 198 } { $r.MediaErrors = [double]$r.MediaErrors + $raw }
+                { $_ -in 174, 192 } { if ($null -eq $r.UnsafeShutdowns) { $r.UnsafeShutdowns = $raw } }
+            }
+        }
+        if ($r.Passed -eq $false) { $r.CriticalWarning = 4.0 }   # the drive's own verdict "failing": as NVMe's "reliability degraded"
+        elseif ($null -ne $r.Passed) { $r.CriticalWarning = 0.0 }
+    } else { return $null }
+    if (-not $r.Serial) { $r.Serial = if ($Dev) { $Dev } else { $r.Model } }
+    [pscustomobject]$r
+}
+# pairs, not an [ordered] table: indexing one of those with an int takes the item at that position, not the key
+$SsdWarnBits = @(@(1, 'резерв вільних блоків нижче порогу'), @(2, 'температура поза межами'), @(4, 'надійність знизилась'), @(8, 'диск перейшов у режим лише читання'), @(16, 'збій резервного живлення'))
+function Get-SsdWarnText([int]$Bits) {
+    $t = @($SsdWarnBits | Where-Object { $Bits -band $_[0] } | ForEach-Object { $_[1] })
+    if ($t.Count) { $t -join ', ' } else { 'код ' + $Bits }
+}
+
+# Free space of the drive Windows runs from, in GB as Explorer shows them (what this user may still use).
+function Get-SystemSpace {
+    try {
+        $d = New-Object IO.DriveInfo ($env:SystemDrive)
+        if ($d.IsReady -and $d.TotalSize -gt 0) { return [pscustomobject]@{ Drive = $env:SystemDrive; FreeGB = $d.AvailableFreeSpace / 1GB; SizeGB = $d.TotalSize / 1GB; Pct = $d.AvailableFreeSpace / $d.TotalSize * 100 } }
+    } catch { }
+    $null
+}
+# Little room left: under 10 GB, or under 10% of the drive (but not when that is still 50 GB or more, on a big disk).
+function Test-LowSpace([double]$FreeGB, [double]$SizeGB) { $FreeGB -lt 10 -or ($SizeGB -gt 0 -and $FreeGB / $SizeGB -lt 0.1 -and $FreeGB -lt 50) }

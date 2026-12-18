@@ -716,7 +716,7 @@ $XamlText = @'
               <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                 <TextBlock Text="Термінові листи" Style="{StaticResource RowTitle}"/>
-                <TextBlock Text="Одразу, не чекаючи щоденного звіту: аварійне вимкнення, процесор 95 °C і вище понад хвилину, вентилятор стоїть при гарячому процесорі, повне зависання системи. Не частіше разу на 6 год для кожного виду й не більше 4 на день." Style="{StaticResource Hint}"/>
+                <TextBlock Text="Одразу, не чекаючи щоденного звіту: аварійне вимкнення, процесор 95 °C і вище понад хвилину, вентилятор стоїть при гарячому процесорі, повне зависання системи, програма пише на диск 2+ ГБ на годину (чи сам диск отримує 50+ ГБ) пів години поспіль, нові помилки чи сильний знос SSD, на диску C: менше 5 ГБ. Не частіше разу на 6 год для кожного виду й не більше 4 на день." Style="{StaticResource Hint}"/>
               </StackPanel>
               <ToggleButton x:Name="MonAlerts" Grid.Column="1" Style="{StaticResource Switch}" VerticalAlignment="Center"/>
             </Grid>

@@ -1,4 +1,4 @@
-# Smoke test of the one-off check without admin rights, stress test, Defender scan or energy report:
+﻿# Smoke test of the one-off check without admin rights, stress test, Defender scan or energy report:
 # it must finish and write its summary. USERPROFILE points to a scratch folder so the phases it records
 # never land in a real monitor's data.
 $ErrorActionPreference = 'Stop'
@@ -28,7 +28,9 @@ try {
     else {
         $s = [IO.File]::ReadAllText($sum[0].FullName)
         Write-Host '--- summary (start)'; Write-Host ($s.Substring(0, [math]::Min(2000, $s.Length)))
-        foreach ($need in 'Smart App Control', 'Windows') { if (-not $s.Contains($need)) { $fail += "the summary has no '$need'" } }
+        foreach ($need in 'Smart App Control', 'Windows', 'Хто писав на диск') { if (-not $s.Contains($need)) { $fail += "the summary has no '$need'" } }
+        $ps = Join-Path $sum[0].DirectoryName 'processes_summary.csv'
+        if ((Test-Path -LiteralPath $ps) -and ([IO.File]::ReadAllLines($ps)[0] -notmatch 'AvgWrMBs')) { $fail += 'processes_summary.csv has no AvgWrMBs' }
     }
     $phases = @(Get-ChildItem -LiteralPath (Join-Path $tmp 'profile\HeatDiagMonitor\data') -Filter 'oneoff-*.csv' -ErrorAction SilentlyContinue)
     if (-not $phases.Count) { $fail += 'the one-off phases were not recorded' }

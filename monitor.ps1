@@ -119,13 +119,16 @@ $State = [ordered]@{
     lastSendOk = $null; lastSendAt = ''; lastSendError = ''; outbox = 0; meCpuPct = $null; meMemMB = $null; running = $true
     appVersion = $AppVersion; lastUpdateCheck = ''; lastUpdateError = ''
     alertLast = @{}; alertDay = ''; alertDayN = 0; lastCrashCheck = ''; lastSelfTest = ''; selfTestTry = ''; zoneFlat = $false
+    ssd = @{}; lastDiskLog = ''; spaceLow = ''
 }
 $PrevLastSample = $null
 if (Test-Path -LiteralPath $StatePath) {
     try {
         $old = [IO.File]::ReadAllText($StatePath) | ConvertFrom-Json
-        foreach ($k in 'lastReport', 'lastReportFile', 'lastReportSubject', 'lastSendOk', 'lastSendAt', 'lastSendError', 'alertDay', 'alertDayN', 'lastCrashCheck', 'lastSelfTest', 'selfTestTry', 'zoneFlat') { if ($null -ne $old.$k) { $State[$k] = $old.$k } }
+        foreach ($k in 'lastReport', 'lastReportFile', 'lastReportSubject', 'lastSendOk', 'lastSendAt', 'lastSendError', 'alertDay', 'alertDayN', 'lastCrashCheck', 'lastSelfTest', 'selfTestTry', 'zoneFlat', 'lastDiskLog', 'spaceLow') { if ($null -ne $old.$k) { $State[$k] = $old.$k } }
         if ($old.alertLast) { foreach ($p in $old.alertLast.PSObject.Properties) { $State.alertLast[$p.Name] = [string]$p.Value } }
+        # per SSD (by serial): the values the last urgent letter was about, so a letter goes once per change
+        if ($old.ssd) { foreach ($p in $old.ssd.PSObject.Properties) { $v = $p.Value; $State.ssd[$p.Name] = @{ Media = $v.Media; Wear = $v.Wear; Warn = $v.Warn } } }
         $PrevLastSample = ConvertTo-Time ([string]$old.lastSample)
     } catch { }
 }
@@ -144,7 +147,7 @@ function Save-State {
     $State.outbox = @(Get-ChildItem -LiteralPath $Outbox -Filter *.zip -ErrorAction SilentlyContinue).Count
     try {
         $tmp = $StatePath + '.tmp'
-        [IO.File]::WriteAllText($tmp, (([pscustomobject]$State) | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+        [IO.File]::WriteAllText($tmp, (([pscustomobject]$State) | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
         Move-Item -LiteralPath $tmp -Destination $StatePath -Force
     } catch { }
 }
@@ -153,8 +156,8 @@ function Save-State {
 $SampleCols = 'Time', 'CpuPct', 'FreqMHz', 'PerfPct', 'LimitPct', 'DpcPct', 'IntPct', 'ZoneC', 'PassivePct', 'PkgW', 'SsdC',
     'MemFreeMB', 'CommitPct', 'PageReadsSec', 'DiskBusyPct', 'DiskLatMs', 'DiskQueue', 'DiskMBs', 'GpuPct',
     'Power', 'BattPct', 'Saver', 'PowerMode', 'IdleSec', 'App', 'MaxLateMs', 'HungWin', 'Top', 'TopIo', 'TopMem',
-    'GpuIntPct', 'GpuDisPct', 'GpuDisC', 'GpuTop'
-$ProcCols = 'Time', 'Name', 'Cpu', 'IoMBs', 'Idle', 'Detail'
+    'GpuIntPct', 'GpuDisPct', 'GpuDisC', 'GpuTop', 'DiskWrMBs', 'SysFreeGB', 'SysSizeGB'
+$ProcCols = 'Time', 'Name', 'Cpu', 'IoMBs', 'Idle', 'Detail', 'WrMBs'
 $EpisodeCols = 'Start', 'Seconds', 'Kind', 'Process'
 
 function ConvertTo-CsvField($V) {
@@ -223,8 +226,10 @@ $C = [ordered]@{
     DiskLat   = '\PhysicalDisk(_Total)\Avg. Disk sec/Transfer'
     DiskQueue = '\PhysicalDisk(_Total)\Current Disk Queue Length'
     DiskBytes = '\PhysicalDisk(_Total)\Disk Bytes/sec'
+    DiskWr    = '\PhysicalDisk(*)\Disk Write Bytes/sec'   # per disk ("0 C:") and _Total
     ProcCpu   = '\Process(*)\% Processor Time'
     ProcIo    = '\Process(*)\IO Data Bytes/sec'
+    ProcWr    = '\Process(*)\IO Write Bytes/sec'
     ProcMem   = '\Process(*)\Working Set - Private'
     ProcId    = '\Process(*)\ID Process'
 }
@@ -245,7 +250,8 @@ function Read-Total([string]$Key) {
     $null
 }
 
-# SSD temperature through smartctl, once a minute (NVMe answers without admin rights).
+# SSD temperature through smartctl, once a minute (NVMe answers without admin rights). The same call gives the
+# drive's health (lifetime writes, wear, errors): the latest is kept for the hourly disk log.
 $SmartExe = Join-Path $PSScriptRoot 'tools\smartctl.exe'
 $SsdDevs = @()
 if (Test-Path -LiteralPath $SmartExe) {
@@ -253,6 +259,17 @@ if (Test-Path -LiteralPath $SmartExe) {
         $scan = (& $SmartExe --scan-open -j 2>$null) -join "`n" | ConvertFrom-Json -ErrorAction Stop
         $SsdDevs = @($scan.devices | Where-Object { $_.type -match 'nvme' -or $_.type -eq 'ata' })
     } catch { }
+}
+$SsdAll = $SsdDevs   # kept when slow readings switch the minute temperature off: the hourly log still reads them
+$SsdHealth = @{}     # device name -> @{ At; H = ConvertFrom-SmartJson }
+function Read-SmartDevice($D) {
+    try {
+        $o = (& $SmartExe -i -A -j -d $D.type $D.name 2>$null) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+        $h = ConvertFrom-SmartJson $o ([string]$D.name)
+        if ($h) { $script:SsdHealth[[string]$D.name] = @{ At = Get-Date; H = $h } }
+        return $o
+    } catch { }
+    $null
 }
 # A slow smartctl (the laptop is under heavy load) pauses SSD readings for 10 min; three slow runs in a row turn them off.
 $SsdPauseUntil = [datetime]::MinValue
@@ -262,11 +279,11 @@ function Get-SsdTemp {
     $max = $null
     $t = [Diagnostics.Stopwatch]::StartNew()
     foreach ($d in $SsdDevs) {
-        try {
-            $o = (& $SmartExe -A -j -d $d.type $d.name 2>$null) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+        $o = Read-SmartDevice $d
+        if ($o) {
             $c = $o.temperature.current
             if ($null -ne $c -and ($null -eq $max -or $c -gt $max)) { $max = [double]$c }
-        } catch { }
+        }
     }
     if ($t.ElapsedMilliseconds -gt 3000) {
         $script:SsdSlowRuns++
@@ -400,17 +417,30 @@ function Get-Sample {
     $m.DiskQueue = Read-Total 'DiskQueue'
     $db = Read-Total 'DiskBytes'
     $m.DiskMBs = if ($null -ne $db) { $db / 1MB } else { $null }
+    # writes per physical disk (instance "0 C:": the number is the disk's) and all together
+    $m.DiskWrMBs = $null; $m.DiskWr = @{}
+    $dw = Read-Series 'DiskWr'
+    if ($dw) {
+        for ($i = 0; $i -lt $dw.Names.Length; $i++) {
+            $v = $dw.Values[$i]
+            if ([double]::IsNaN($v)) { continue }
+            if ($dw.Names[$i] -eq '_Total') { $m.DiskWrMBs = $v / 1MB }
+            elseif ($dw.Names[$i] -match '^(\d+)') { $m.DiskWr[[int]$Matches[1]] = $v / 1MB }
+        }
+    }
 
     # Processes: % of the whole CPU, several instances of one program added up.
     $procs = @{}
     $memBy = @{}
     $cpu = Read-Series 'ProcCpu'
     $io = Read-Series 'ProcIo'
+    $wr = Read-Series 'ProcWr'
     $mem = Read-Series 'ProcMem'
     $ids = Read-Series 'ProcId'
     if ($cpu) {
         $nId = if ($ids) { $ids.Names.Length } else { 0 }
         $nIo = if ($io) { $io.Names.Length } else { 0 }
+        $nWr = if ($wr) { $wr.Names.Length } else { 0 }
         $nMem = if ($mem) { $mem.Names.Length } else { 0 }
         for ($i = 0; $i -lt $cpu.Names.Length; $i++) {
             $n = $cpu.Names[$i]
@@ -419,6 +449,8 @@ function Get-Sample {
             if ([double]::IsNaN($c)) { $c = 0 }
             $o = 0.0
             if ($i -lt $nIo -and $io.Names[$i] -eq $n -and -not [double]::IsNaN($io.Values[$i])) { $o = $io.Values[$i] }
+            $w = 0.0
+            if ($i -lt $nWr -and $wr.Names[$i] -eq $n -and -not [double]::IsNaN($wr.Values[$i])) { $w = $wr.Values[$i] }
             $name = $n -replace '#\d+$', ''
             if ($i -lt $nMem -and $mem.Names[$i] -eq $n -and -not [double]::IsNaN($mem.Values[$i])) { $memBy[$name] = [double]$memBy[$name] + $mem.Values[$i] / 1MB }
             if (-not $SeenNames.ContainsKey($name)) {
@@ -427,15 +459,16 @@ function Get-Sample {
             }
             if ($c -lt 0.05 -and $o -lt 10KB) { continue }
             $p = $procs[$name]
-            if (-not $p) { $p = @{ Cpu = 0.0; Io = 0.0; Parts = @{} }; $procs[$name] = $p }
+            if (-not $p) { $p = @{ Cpu = 0.0; Io = 0.0; Wr = 0.0; Parts = @{} }; $procs[$name] = $p }
             $share = $c / $NLogical
             $p.Cpu += $share
             $p.Io += $o / 1MB
+            $p.Wr += $w / 1MB
             $tag = ''
             if ($share -ge 1 -and $name -match $TagRx -and $i -lt $nId -and $ids.Names[$i] -eq $n -and -not [double]::IsNaN($ids.Values[$i])) { $tag = Get-ProcTag ([int]$ids.Values[$i]) $name }
             $pt = $p.Parts[$tag]
-            if (-not $pt) { $pt = @{ Cpu = 0.0; Io = 0.0 }; $p.Parts[$tag] = $pt }
-            $pt.Cpu += $share; $pt.Io += $o / 1MB
+            if (-not $pt) { $pt = @{ Cpu = 0.0; Io = 0.0; Wr = 0.0 }; $p.Parts[$tag] = $pt }
+            $pt.Cpu += $share; $pt.Io += $o / 1MB; $pt.Wr += $w / 1MB
         }
     }
     $m.Procs = $procs
@@ -643,6 +676,90 @@ function Get-CrashContext($C) {
     $head + ': ' + ($p -join ', ') + '.'
 }
 
+# SSD writes, wear and health (disk-<date>.csv, once an hour) and free space of the system drive (samples, every
+# 10 min). Writes per day go by the calendar, the time the laptop was off included: a drive's power-on hours can be
+# far too low (deep idle is not counted), so they give no rates. $Crashes: unexpected shutdowns Windows logged.
+function Get-DiskSection([datetime]$From, [datetime]$To, $Rows, [int]$Crashes) {
+    $res = @{ Lines = New-Object Collections.Generic.List[string]; Flags = New-Object Collections.Generic.List[string]
+        Oks = New-Object Collections.Generic.List[string]; Tags = New-Object Collections.Generic.List[string] }
+    $fromS = Format-Time $From
+    $gb = { param($v) if ($null -eq $v) { '—' } elseif ($v -ge 1000) { '{0} ТБ' -f (F ($v / 1000) '0.0#') } elseif ($v -ge 10) { '{0} ГБ' -f (F $v) } else { '{0} ГБ' -f (F $v '0.#') } }
+    $drives = 0
+    $all = Import-Period 'disk' $To.AddDays(-90) $To.AddSeconds(1) 'Time'   # assigned first: it returns its list wrapped
+    foreach ($g in @($all | Group-Object Serial)) {
+        $rs = @($g.Group | Sort-Object Time)
+        $inP = @($rs | Where-Object { [string]::CompareOrdinal([string]$_.Time, $fromS) -ge 0 })
+        if (-not $inP.Count) { continue }   # not seen in this period (taken out)
+        $drives++
+        $last = $inP[-1]; $first = $rs[0]
+        $before = @($rs | Where-Object { [string]::CompareOrdinal([string]$_.Time, $fromS) -lt 0 })
+        $p0 = if ($before.Count) { $before[-1] } else { $inP[0] }
+        $lt = ConvertTo-Time ([string]$last.Time); $ft = ConvertTo-Time ([string]$first.Time)
+        $w = Get-Num $last.WrittenGB; $w0 = Get-Num $p0.WrittenGB; $wf = Get-Num $first.WrittenGB
+        $wear = Get-Num $last.WearPct; $wearF = Get-Num $first.WearPct; $spare = Get-Num $last.SparePct
+        $med = Get-Num $last.MediaErrors; $med0 = Get-Num $p0.MediaErrors; $cw = Get-Num $last.CriticalWarning
+        $us = Get-Num $last.UnsafeShutdowns; $us0 = Get-Num $p0.UnsafeShutdowns; $poh = Get-Num $last.PowerOnHours
+        $name = 'SSD {0}{1}' -f $last.Model, $(if ($last.Bus) { ' (' + $last.Bus + ')' } else { '' })
+        $res.Lines.Add(('{0}: за весь час записано {1}, прочитано {2}{3}.' -f $name, (& $gb $w), (& $gb (Get-Num $last.ReadGB)), $(if ($null -ne $poh) { '; увімкнений {0} год за лічильником диска' -f (F $poh) } else { '' })))
+        # writes: in this period, and per day by the calendar over all the days logged (up to 90)
+        $wr = @()
+        if ($null -ne $w -and $null -ne $w0 -and $p0 -ne $last) { $wr += 'за цей період {0}' -f (& $gb ([math]::Max(0, $w - $w0))) }
+        $spanD = if ($lt -and $ft) { ($lt - $ft).TotalDays } else { 0 }
+        if ($null -ne $w -and $null -ne $wf -and $spanD -ge 1) {
+            $perDay = ($w - $wf) / $spanD
+            $wr += 'у середньому {0} на день за {1} дн. спостереження (за календарем, разом із часом, коли ноутбук вимкнений), тобто близько {2} ТБ на рік' -f (& $gb $perDay), (F $spanD), (F ($perDay * 365 / 1000) '0.#')
+        } elseif ($null -ne $w -and $null -ne $wf -and $spanD -ge 0.25) {
+            $wr += 'за {0} спостереження {1}; якби так щодня, це близько {2} на день' -f (Format-Dur ($spanD * 86400)), (& $gb ($w - $wf)), (& $gb (($w - $wf) / $spanD))
+        }
+        if ($wr.Count) { $res.Lines.Add('  Запис: ' + ($wr -join '; ') + '.') }
+        $hp = @()
+        if ($null -ne $wear) { $hp += 'знос {0}%{1}' -f (F $wear), $(if ($null -ne $wearF -and $wear - $wearF -ge 1) { ' (+{0} за {1} дн.)' -f (F ($wear - $wearF)), (F $spanD) } else { '' }) }
+        if ($null -ne $spare) { $hp += 'резервних блоків {0}%' -f (F $spare) }
+        if ($null -ne $med) { $hp += 'помилок носія {0}{1}' -f (F $med), $(if ($null -ne $med0 -and $med -gt $med0) { ' (+{0} за період)' -f (F ($med - $med0)) } else { '' }) }
+        if ($null -ne $us) {
+            $hp += 'раптових вимкнень живлення {0}{1}' -f (F $us), $(if ($null -ne $us0 -and $us -gt $us0) { ' (+{0} за період{1})' -f (F ($us - $us0)), $(if ($Crashes) { '; Windows теж записала аварійне вимкнення' } else { '' }) } else { '' })
+        }
+        if ($null -ne (Get-Num $last.TempC)) { $hp += '{0} °C' -f (F (Get-Num $last.TempC)) }
+        if ($hp.Count) { $res.Lines.Add('  Стан: ' + ($hp -join ', ') + '.') }
+        $bad = $false
+        if ($null -ne $med -and $null -ne $med0 -and $med -gt $med0) {
+            $res.Flags.Add(('{0}: нові помилки носія ({1} → {2}): це дані, які диск не зміг прочитати чи записати. Диск починає псуватися: скопіюйте важливі файли на інший диск чи в хмару.' -f $name, (F $med0), (F $med)))
+            $res.Tags.Add('помилки SSD'); $bad = $true
+        } elseif ($null -ne $med -and $med -gt 0) { $res.Flags.Add(('{0}: помилок носія {1} (нових за період немає). Варто мати копію важливих файлів.' -f $name, (F $med))); $bad = $true }
+        if ($null -ne $cw -and $cw -ne 0) {
+            $res.Flags.Add(('{0} сам повідомляє про проблему: {1}.' -f $name, (Get-SsdWarnText ([int]$cw))))
+            $res.Tags.Add('попередження SSD'); $bad = $true
+        }
+        if ($null -ne $wear -and $wear -ge 80) {
+            $res.Flags.Add(('{0} витратив {1}% свого ресурсу запису: час планувати заміну й мати копію важливих файлів.' -f $name, (F $wear)))
+            $res.Tags.Add('знос SSD'); $bad = $true
+        }
+        if (-not $bad -and ($null -ne $wear -or $null -ne $med)) { $res.Oks.Add(('{0}: знос {1}%, помилок носія немає.' -f $name, (F $wear))) }
+    }
+    if ($drives) { $res.Lines.Add('  Що це означає: звичайна робота — 10–50 ГБ запису на день. Головне — знос: це частка ресурсу запису, яку диск уже витратив; якщо за рік він росте на кілька відсотків, диска вистачить на роки. Ці цифри рахує сам SSD, вони точні.') }
+    elseif (-not @($SsdAll).Count) { $res.Lines.Add('Стану SSD не видно: smartctl не знайшов внутрішнього диска, який би відповідав без прав адміністратора.') }
+
+    # everything Windows wrote and read, all disks together (USB sticks too)
+    $wSum = 0.0; $tSum = 0.0; $n = 0
+    foreach ($r in $Rows) { $x = Get-Num $r.DiskWrMBs; if ($null -ne $x) { $wSum += $x; $n++; $t = Get-Num $r.DiskMBs; if ($null -ne $t) { $tSum += $t } } }
+    if ($n) { $res.Lines.Add(('Усі диски за даними Windows: записано {0}, прочитано {1} за {2} роботи.' -f (& $gb ($wSum * $Interval * 1MB / 1e9)), (& $gb ([math]::Max(0, $tSum - $wSum) * $Interval * 1MB / 1e9)), (Format-Dur ($n * $Interval)))) }
+
+    # free space on the system drive
+    $sp = @($Rows | Where-Object { $null -ne (Get-Num $_.SysFreeGB) })
+    if ($sp.Count) {
+        $lo = $sp[0]; foreach ($r in $sp) { if ((Get-Num $r.SysFreeGB) -lt (Get-Num $lo.SysFreeGB)) { $lo = $r } }
+        $cur = $sp[-1]; $size = Get-Num $cur.SysSizeGB; $free = Get-Num $cur.SysFreeGB; $min = Get-Num $lo.SysFreeGB; $loAt = (ConvertTo-Time ([string]$lo.Time)).ToString('dd.MM HH:mm', $Inv)
+        $res.Lines.Add(('Диск {0} зараз вільно {1} ГБ з {2} ГБ ({3}%){4}.' -f $env:SystemDrive, (F $free '0.#'), (F $size), (F ($free / [math]::Max(1, $size) * 100)),
+            $(if ($min -lt $free - 0.5) { '; найменше за період — {0} ГБ ({1})' -f (F $min '0.#'), $loAt } else { '' })))
+        if (Test-LowSpace $min $size) {
+            $res.Flags.Add(('На диску {0} лишалось мало місця: {1} ГБ з {2} ГБ ({3}). Коли системний диск майже повний, Windows гальмує й може зависати: їй ніде тримати файл підкачки, тимчасові файли й оновлення. Варто звільнити місце: «Параметри» → «Система» → «Памʼять».' -f
+                $env:SystemDrive, (F $min '0.#'), (F $size), $loAt))
+            $res.Tags.Add('мало місця')
+        } else { $res.Oks.Add(('На диску {0} вільно {1} ГБ з {2} ГБ.' -f $env:SystemDrive, (F $free), (F $size))) }
+    }
+    $res
+}
+
 function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $rows = Import-Period 'samples' $From $To 'Time'
     $procRows = Import-Period 'procs' $From $To 'Time'
@@ -812,7 +929,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
 
     # processes: average share of the whole CPU over the covered time, and while nobody used the laptop
     # disk: MB read + written per process (all file I/O, network files included), and during the slow-disk moments
-    $pAll = @{}; $pIdle = @{}; $ioAll = @{}; $ioBad = @{}; $pDet = @{}; $pDetIdle = @{}
+    $pAll = @{}; $pIdle = @{}; $ioAll = @{}; $ioBad = @{}; $pDet = @{}; $pDetIdle = @{}; $wrAll = @{}; $rdAll = @{}
     $selfRuns = @($oneoff | Where-Object { $_.Phase -eq 'selftest' })   # the monitor's own cooling test is not a culprit
     foreach ($p in $procRows) {
         $c = Get-Num $p.Cpu
@@ -835,8 +952,16 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             $ioAll[$p.Name] = [double]$ioAll[$p.Name] + $io * $iv
             if ($diskBad.Contains($p.Time)) { $ioBad[$p.Name] = [double]$ioBad[$p.Name] + $io * $iv }
         }
+        # writes apart from reads (rows of this version on: older ones have no WrMBs)
+        $wrv = Get-Num $p.WrMBs
+        if ($null -ne $wrv) {
+            $wrAll[$p.Name] = [double]$wrAll[$p.Name] + $wrv * $iv
+            if ($null -ne $io) { $rdAll[$p.Name] = [double]$rdAll[$p.Name] + [math]::Max(0, $io - $wrv) * $iv }
+        }
     }
     $fmtMB = { param($mb) if ($mb -ge 1024) { '{0} ГБ' -f (F ($mb / 1024) '0.#') } else { '{0} МБ' -f (F $mb) } }
+    # writes in decimal units, as the SSD counts them (Windows' counters are in binary MB)
+    $fmtDec = { param($mib) $b = [double]$mib * 1MB; if ($b -ge 1e9) { '{0} ГБ' -f (F ($b / 1e9) '0.#') } else { '{0} МБ' -f (F ($b / 1e6)) } }
     # " (DiskWatch.ps1 ← svchost 15,1; -EncodedCommand ← claude 5,2)" after a program's share
     $detText = {
         param($Map, [string]$Name, [double]$Div)
@@ -1114,6 +1239,12 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     foreach ($x in $stSec.Oks) { $oks.Add($x) }
     if ($stSec.Tag) { $tags.Add($stSec.Tag) }
 
+    # ---- SSD writes, wear and free space
+    $dsk = Get-DiskSection $From $To $rows $crashes.Count
+    foreach ($x in $dsk.Flags) { $flags.Add($x) }
+    foreach ($x in $dsk.Oks) { $oks.Add($x) }
+    foreach ($x in $dsk.Tags) { if (-not $tags.Contains($x)) { $tags.Add($x) } }
+
     $me = ''
     if ($null -ne $State.meCpuPct) { $me = 'Сам монітор: {0}% процесора, {1} МБ памʼяті.' -f (F $State.meCpuPct '0.0#'), (F $State.meMemMB) }
 
@@ -1187,6 +1318,11 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('ТЕСТ ОХОЛОДЖЕННЯ (раз на тиждень: 3 хв повного навантаження, коли ноутбук від мережі й ним не користуються)')
         foreach ($x in $stSec.Lines) { $L.Add($x) }
     }
+    if ($dsk.Lines.Count) {
+        $L.Add('')
+        $L.Add('ДИСКИ (запис, знос і вільне місце)')
+        foreach ($x in $dsk.Lines) { $L.Add($x) }
+    }
 
     $L.Add('')
     $L.Add('ПО ГОДИНАХ')
@@ -1213,7 +1349,14 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $L.Add('')
     $L.Add('ХТО НАВАНТАЖУВАВ ПРОЦЕСОР (% усього процесора в середньому за час роботи)')
     foreach ($x in @($pAll.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10)) { $L.Add(('  {0,-28} {1,6}{2}' -f $x.Key, (F ($x.Value / $rows.Count) '0.0#'), (& $detText $pDet $x.Key $rows.Count))) }
-    if ($ioAll.Count) {
+    $wrTop = @($wrAll.GetEnumerator() | Where-Object { $_.Value -ge 1 } | Sort-Object Value -Descending | Select-Object -First 8)
+    if ($wrTop.Count) {
+        $L.Add('')
+        $L.Add('ХТО ПИСАВ НА ДИСК (за лічильниками Windows, тож це оцінка: сюди входять і pipes, і частина мережевого обміну)')
+        $L.Add(('  {0,-28} {1,10} {2,10}' -f '', 'записано', 'прочитано'))
+        foreach ($x in $wrTop) { $L.Add(('  {0,-28} {1,10} {2,10}' -f $x.Key, (& $fmtDec $x.Value), (& $fmtDec $rdAll[$x.Key]))) }
+        if ($dsk.Lines.Count) { $L.Add('  Скільки справді записано на SSD, рахує сам диск: див. розділ «ДИСКИ».') }
+    } elseif ($ioAll.Count) {
         $L.Add('')
         $L.Add('ХТО НАВАНТАЖУВАВ ДИСК (прочитано й записано за період, разом із мережевими файлами)')
         foreach ($x in @($ioAll.GetEnumerator() | Where-Object { $_.Value -ge 1 } | Sort-Object Value -Descending | Select-Object -First 8)) { $L.Add(('  {0,-28} {1,9}' -f $x.Key, (& $fmtMB $x.Value))) }
@@ -1280,7 +1423,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         }
     }
     $L.Add('')
-    $L.Add(('Монітор: інтервал {0} с, звіт {1}. Сирі дані в архіві: samples (показники), procs (процеси), episodes (зависання, сон){2}.' -f $Interval, $(switch ($Reason) { 'manual' { 'на запит' } 'test' { 'тестовий' } default { 'щоденний' } }), ($(if ($sens.Count) { ', sensors (датчики LibreHardwareMonitor) і sensors-inventory (усі датчики, які він бачить)' } else { '' }) + $(if ($oneoff.Count) { ', oneoff (етапи разової перевірки)' } else { '' }))))
+    $L.Add(('Монітор: інтервал {0} с, звіт {1}. Сирі дані в архіві: samples (показники), procs (процеси), episodes (зависання, сон), disk (стан SSD щогодини){2}.' -f $Interval, $(switch ($Reason) { 'manual' { 'на запит' } 'test' { 'тестовий' } default { 'щоденний' } }), ($(if ($sens.Count) { ', sensors (датчики LibreHardwareMonitor) і sensors-inventory (усі датчики, які він бачить)' } else { '' }) + $(if ($oneoff.Count) { ', oneoff (етапи разової перевірки)' } else { '' }))))
 
     $tagText = if ($tags.Count) { $tags -join ', ' } else { 'без помітних проблем' }
     $subject = 'Ноутбук {0}: {1} – {2}' -f $env:COMPUTERNAME, $To.ToString('dd.MM', $Inv), $tagText
@@ -1293,7 +1436,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     try {
         [IO.File]::WriteAllText((Join-Path $stage 'summary.txt'), $body, $Utf8Bom)
         for ($d = $From.Date; $d -le $To.Date; $d = $d.AddDays(1)) {
-            foreach ($k in 'samples', 'procs', 'episodes', 'sensors', 'oneoff') {
+            foreach ($k in 'samples', 'procs', 'episodes', 'sensors', 'oneoff', 'disk') {
                 $p = Join-Path $DataDir ('{0}-{1}.csv' -f $k, $d.ToString('yyyy-MM-dd', $Inv))
                 if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage }
             }
@@ -1351,7 +1494,9 @@ function Send-Outbox {
 
 function Remove-OldFiles {
     $cut = (Get-Date).AddDays(-30)
-    Get-ChildItem -LiteralPath $DataDir -Filter *.csv -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut -and $_.Name -ne 'selftest.csv' } | Remove-Item -Force -ErrorAction SilentlyContinue
+    $cutDisk = (Get-Date).AddDays(-400)   # the hourly SSD log is tiny and its trend is worth a year
+    Get-ChildItem -LiteralPath $DataDir -Filter *.csv -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'selftest.csv' -and $_.LastWriteTime -lt $(if ($_.Name -like 'disk-*') { $cutDisk } else { $cut }) } | Remove-Item -Force -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $SentDir -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut.AddDays(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue
     $old = @(Get-ChildItem -LiteralPath $Outbox -Filter *.zip -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -Skip 14)
     foreach ($z in $old) { Remove-Item -LiteralPath $z.FullName, ([IO.Path]::ChangeExtension($z.FullName, '.txt')) -Force -ErrorAction SilentlyContinue }
@@ -1390,8 +1535,10 @@ function Write-WatchEpisode([string]$Line) {
 
 # ------------------------------------------------------------------ urgent letters
 # Sent at once, not with the daily report: an unexpected shutdown found after the start, the CPU at 95+ °C for over
-# a minute, the fan standing still with the CPU over 80 °C for over a minute, a full freeze of the system. At most
-# one letter of a kind in 6 hours and 4 a day; none while the one-off check or the cooling test runs.
+# a minute, the fan standing still with the CPU over 80 °C for over a minute, a full freeze of the system; and for the
+# disk: a program writing 2+ GB/h or a disk taking 50+ GB/h for 30 min, new SSD media errors, SSD wear past 80/90/100%,
+# an SSD critical warning, under 5 GB free on the system drive. At most one letter of a kind in 6 hours and 4 a day;
+# none about heat, freezes or writes while the one-off check or the cooling test runs.
 $HotC = if ($CpuName -match 'Intel') { 100 } else { 95 }   # where the CPU throttles itself: Intel at 100 °C, Ryzen 4000 at about 95 °C
 $PendingFreeze = New-Object Collections.Generic.List[object]
 $SensTail = @{ Path = ''; Pos = 0L; Idx = $null; Rows = New-Object Collections.Generic.List[object] }
@@ -1499,7 +1646,7 @@ function Send-Alert([string]$Kind, [string]$What, [string[]]$Lines, [datetime]$A
     try {
         [IO.File]::WriteAllText((Join-Path $stage 'alert.txt'), $body, $Utf8Bom)
         foreach ($d in @($At.Date, $now.Date | Sort-Object -Unique)) {
-            foreach ($k in 'samples', 'sensors', 'episodes', 'oneoff') {
+            foreach ($k in 'samples', 'sensors', 'episodes', 'oneoff', 'procs', 'disk') {
                 $p = Join-Path $DataDir ('{0}-{1}.csv' -f $k, $d.ToString('yyyy-MM-dd', $Inv))
                 if (Test-Path -LiteralPath $p) { try { Copy-Item -LiteralPath $p -Destination $stage -ErrorAction Stop } catch { } }
             }
@@ -1579,6 +1726,159 @@ function Test-FreezeAlerts {
         '', 'Що це означає: так буває через драйвер (відео, Wi-Fi, диск), прошивку або перегрів. Якщо це повторюється, у щоденному звіті буде видно, що відбувалося перед кожним зависанням.',
         '', (Get-CrashContext ([pscustomobject]@{ Boot = $x.Start; LastAlive = $x.Start })))
     [void](Send-Alert 'freeze' ('ноутбук завис на {0}' -f (Format-Dur $x.Sec)) $lines $x.Start)
+}
+
+# ---- disk writes, as DiskWatch: in 15-minute windows, per program (Windows' counters) and per disk. A program
+# writing 2+ GB an hour, or a disk taking 50+ GB an hour, for two windows in a row (30 min) gets a letter.
+# A gap in the samples (sleep) starts the count over.
+$WrWin = $null
+$WrStreak = @{}
+$WrWinSec = 900
+function Add-WriteSample($M, [datetime]$Now) {
+    $w = $script:WrWin
+    if (-not $w -or ($Now - $w.Last).TotalSeconds -gt 3 * $Interval + 30 -or $Now -lt $w.Last) {
+        if ($w) { $script:WrStreak = @{} }
+        $script:WrWin = @{ Start = $Now; Last = $Now; Sec = 0.0; Procs = @{}; Disks = @{} }
+        return
+    }
+    $dt = ($Now - $w.Last).TotalSeconds
+    $w.Last = $Now
+    $w.Sec += $dt
+    foreach ($kv in $M.Procs.GetEnumerator()) { if ($kv.Value.Wr -gt 0) { $w.Procs[$kv.Key] = [double]$w.Procs[$kv.Key] + $kv.Value.Wr * $dt } }
+    if ($M.DiskWr) { foreach ($kv in $M.DiskWr.GetEnumerator()) { $w.Disks[$kv.Key] = [double]$w.Disks[$kv.Key] + $kv.Value * $dt } }
+    if (($Now - $w.Start).TotalSeconds -lt $WrWinSec) { return }
+    $script:WrWin = @{ Start = $Now; Last = $Now; Sec = 0.0; Procs = @{}; Disks = @{} }
+    Close-WriteWindow $w
+}
+
+# A full window: rates in GB an hour (decimal, as SSDs count), streaks, letters.
+function Close-WriteWindow($W) {
+    if ($W.Sec -lt 0.8 * $WrWinSec) { $script:WrStreak = @{}; return }
+    $hours = $W.Sec / 3600
+    $procs = @($W.Procs.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Name = $_.Key; GBh = $_.Value * 1MB / 1e9 / $hours } } | Sort-Object GBh -Descending)
+    $new = @{}
+    $hitP = New-Object Collections.Generic.List[object]; $hitD = New-Object Collections.Generic.List[object]
+    foreach ($p in $procs) {
+        if ($p.GBh -lt 2) { break }
+        $k = 'p:' + $p.Name
+        $new[$k] = [int]$WrStreak[$k] + 1
+        if ($new[$k] -ge 2) { $hitP.Add([pscustomobject]@{ Name = $p.Name; GBh = $p.GBh; Min = $new[$k] * $WrWinSec / 60 }) }
+    }
+    foreach ($kv in $W.Disks.GetEnumerator()) {
+        $gbh = $kv.Value * 1MB / 1e9 / $hours
+        if ($gbh -lt 50) { continue }
+        $k = 'd:' + $kv.Key
+        $new[$k] = [int]$WrStreak[$k] + 1
+        if ($new[$k] -ge 2) { $hitD.Add([pscustomobject]@{ Disk = [int]$kv.Key; GBh = $gbh; Min = $new[$k] * $WrWinSec / 60 }) }
+    }
+    $script:WrStreak = $new
+    if (($hitP.Count -or $hitD.Count) -and -not (Test-AlertQuiet)) { Send-WriteAlerts $hitP $hitD $procs }
+}
+
+function Get-IdleText {
+    $s = try { [HeatDiag.Native]::IdleSeconds() } catch { -1 }
+    if ($s -lt 0) { return '' }
+    if ($s -ge 300) { 'Ноутбуком зараз не користуються вже {0}.' -f (Format-Dur $s) } else { 'Ноутбуком зараз користуються.' }
+}
+function Get-SsdStateText {
+    $t = @($SsdHealth.Values | Where-Object { $null -ne $_.H.WrittenGB } | ForEach-Object { $h = $_.H; 'SSD {0}: за весь час записано {1} ТБ, знос {2}%.' -f $h.Model, (F ($h.WrittenGB / 1000) '0.0#'), (F $h.WearPct) })
+    $t
+}
+
+function Send-WriteAlerts($HitP, $HitD, $Procs) {
+    $why = 'Цифри по програмах приблизні: Windows рахує все, що програма «пише», разом із pipes і частиною мережевого обміну. Скільки справді записано на SSD, рахує сам диск: це в щоденному звіті, розділ «ДИСКИ».'
+    if ($HitD.Count -and (Test-AlertAllowed 'diskwrites')) {
+        $inv = Get-DiskInventory
+        $d = @($HitD | Sort-Object GBh -Descending)[0]
+        $lab = Get-DiskLabel (@($inv | Where-Object { $_.Number -eq $d.Disk }) | Select-Object -First 1)
+        if (-not $lab) { $lab = 'диск ' + $d.Disk }
+        $top = @($Procs | Select-Object -First 3 | Where-Object { $_.GBh -ge 1 } | ForEach-Object { '{0} (~{1} ГБ/год)' -f $_.Name, (F $_.GBh '0.#') })
+        $lines = @(('На {0} іде близько {1} ГБ запису на годину вже {2} хв (за лічильником Windows).' -f $lab, (F $d.GBh), (F $d.Min)),
+            $(if ($top.Count) { 'Найбільше пише: ' + ($top -join ', ') + '.' } else { 'Жодна програма окремо не пише стільки: так пише сама Windows (файл підкачки, кеш) або драйвер.' }),
+            (Get-IdleText), '',
+            'Що це означає: такий потік за кілька годин записує сотні гігабайтів і помітно зношує SSD, а ноутбук гальмує. Так буває при встановленні великих оновлень чи ігор (тоді це скоро мине), але не повинно тривати годинами, коли ноутбуком не користуються.',
+            $why, '') + @(Get-SsdStateText)
+        [void](Send-Alert 'diskwrites' ('на диск іде {0} ГБ/год' -f (F $d.GBh)) $lines (Get-Date))
+    }
+    if ($HitP.Count -and (Test-AlertAllowed 'writes')) {
+        $p = $HitP[0]
+        $more = @($HitP | Select-Object -Skip 1 | ForEach-Object { '{0} (~{1} ГБ/год)' -f $_.Name, (F $_.GBh '0.#') })
+        $lines = @(('Програма {0} записує на диск близько {1} ГБ на годину вже {2} хв (за лічильником Windows).{3}' -f $p.Name, (F $p.GBh '0.#'), (F $p.Min), $(if ($more.Count) { ' Так само: ' + ($more -join ', ') + '.' } else { '' })),
+            (Get-IdleText), '',
+            'Що це означає: так пишуть оновлення Windows, встановлення програм, завантаження великих файлів, синхронізація хмари — це нормально, якщо скоро минає. Якщо так триває годинами, а ноутбуком ніхто не користується, це вада програми чи драйвера (як у драйверів Nvidia 621.x, що безперервно писали свій журнал): вона зношує SSD і гальмує ноутбук.',
+            $why, '') + @(Get-SsdStateText)
+        [void](Send-Alert 'writes' ('{0} пише на диск {1} ГБ/год' -f $p.Name, (F $p.GBh '0.#')) $lines (Get-Date))
+    }
+}
+
+# ---- SSD health once an hour into disk-<date>.csv (smartctl, as DiskWatch): lifetime writes and reads, wear, spare,
+# media errors, critical warning, unsafe shutdowns, power-on hours, temperature. A letter when media errors grow,
+# wear passes 80, 90 or 100%, or the drive raises a critical warning: once per change (held back = tried next hour).
+$DiskCols = 'Time', 'Model', 'Serial', 'WrittenGB', 'ReadGB', 'WearPct', 'SparePct', 'MediaErrors', 'CriticalWarning', 'UnsafeShutdowns', 'PowerOnHours', 'TempC', 'Bus', 'Dev'
+function Save-DiskHealth {
+    if (-not @($SsdAll).Count) { return }
+    $now = Get-Date
+    $rows = New-Object Collections.Generic.List[object]
+    $list = New-Object Collections.Generic.List[object]
+    foreach ($d in $SsdAll) {
+        $x = $SsdHealth[[string]$d.name]
+        if (-not $x -or ($now - $x.At).TotalMinutes -gt 5) { [void](Read-SmartDevice $d); $x = $SsdHealth[[string]$d.name] }   # minute readings paused or off
+        if (-not $x -or ($now - $x.At).TotalMinutes -gt 5) { continue }
+        $h = $x.H
+        $list.Add($h)
+        $rows.Add(@((Format-Time $now), $h.Model, $h.Serial, $h.WrittenGB, $h.ReadGB, $h.WearPct, $h.SparePct, $h.MediaErrors, $h.CriticalWarning, $h.UnsafeShutdowns, $h.PowerOnHours, $h.TempC, $h.Bus, $h.Dev))
+    }
+    Add-DataLines 'disk' $DiskCols $now $rows
+    $State.lastDiskLog = Format-Time $now
+    foreach ($h in $list) { Test-SsdAlerts $h }
+}
+
+function Test-SsdAlerts($H) {
+    $key = [string]$H.Serial
+    $prev = $State.ssd[$key]
+    if (-not $prev) {
+        # first sight: remember the values; a warning the drive raises right now is news even so
+        $prev = @{ Media = $H.MediaErrors; Wear = $H.WearPct; Warn = 0 }
+        $State.ssd[$key] = $prev
+    }
+    # $true: done with this change (letter sent, or letters are off); $false: held back, try again next hour
+    $tell = { param($Kind, $What, $Lines) if ($Cfg.alerts -eq $false) { return $true }; if (-not (Test-AlertAllowed $Kind)) { return $false }; [bool](Send-Alert $Kind $What $Lines (Get-Date)) }
+    $name = 'SSD {0}' -f $H.Model
+    $stateLines = @('', ('Стан диска зараз: записано за весь час {0} ТБ, знос {1}%, резервних блоків {2}%, помилок носія {3}, {4} °C.' -f (F ($H.WrittenGB / 1000) '0.0#'), (F $H.WearPct), (F $H.SparePct), (F $H.MediaErrors), (F $H.TempC)))
+    $copy = 'Варто якнайшвидше скопіювати важливі файли (документи, фото) на інший диск чи в хмару і показати ноутбук майстру: такий SSD міняють.'
+    if ($null -ne $H.MediaErrors -and $null -ne $prev.Media -and $H.MediaErrors -gt [double]$prev.Media) {
+        $lines = @(('{0} повідомив про нові помилки носія: було {1}, тепер {2}. Це дані, які диск не зміг прочитати чи записати.' -f $name, (F $prev.Media), (F $H.MediaErrors)), '', ('Що це означає: диск починає псуватися. ' + $copy)) + $stateLines
+        if (& $tell 'ssd-errors' ('{0}: нові помилки носія' -f $name) $lines) { $prev.Media = $H.MediaErrors }
+    } elseif ($null -ne $H.MediaErrors) { $prev.Media = $H.MediaErrors }
+    $crossed = @(80, 90, 100 | Where-Object { $null -ne $H.WearPct -and $null -ne $prev.Wear -and [double]$prev.Wear -lt $_ -and $H.WearPct -ge $_ })
+    if ($crossed.Count) {
+        $lines = @(('{0} витратив {1}% свого ресурсу запису (перейшов межу {2}%).' -f $name, (F $H.WearPct), $crossed[-1]), '',
+            'Що це означає: виробник обіцяє роботу диска до 100%; після цього він може перейти в режим лише читання чи відмовити. Час планувати заміну SSD і тримати копію важливих файлів.') + $stateLines
+        if (& $tell 'ssd-wear' ('{0}: знос {1}%' -f $name, (F $H.WearPct)) $lines) { $prev.Wear = $H.WearPct }
+    } elseif ($null -ne $H.WearPct) { $prev.Wear = $H.WearPct }
+    $cw = [int]$H.CriticalWarning
+    if ($cw -ne 0 -and $cw -ne [int]$prev.Warn) {
+        $hot = ($cw -band (-bnot 2)) -eq 0
+        $lines = @(('{0} сам повідомив про проблему: {1}.' -f $name, (Get-SsdWarnText $cw)), '',
+            $(if ($hot) { 'Що це означає: диск перегрівся й сам себе гальмує (це схоже на зависання). Найчастіше так буває, коли перегрівається весь ноутбук: пил, висохла термопаста, закриті отвори.' } else { 'Що це означає: так диск попереджає про близьку відмову. ' + $copy })) + $stateLines
+        if (& $tell 'ssd-warning' ('{0}: {1}' -f $name, (Get-SsdWarnText $cw)) $lines) { $prev.Warn = $cw }
+    } elseif ($cw -eq 0) { $prev.Warn = 0 }
+    $State.ssd[$key] = $prev
+}
+
+# The system drive almost full (under 5 GB): Windows slows down and can freeze. Once, then again a day later if still so.
+function Test-SpaceAlert {
+    $sp = $script:Space
+    if (-not $sp) { return }
+    if ($sp.FreeGB -ge 5) { if ($sp.FreeGB -ge 7) { $State.spaceLow = '' }; return }
+    $last = ConvertTo-Time ([string]$State.spaceLow)
+    if (($last -and ((Get-Date) - $last).TotalHours -lt 24) -or -not (Test-AlertAllowed 'space')) { return }
+    $others = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.Name.TrimEnd('\') -ne $sp.Drive -and $_.TotalSize -ge 1GB } |
+        ForEach-Object { '{0} вільно {1} ГБ з {2} ГБ' -f $_.Name.TrimEnd('\'), (F ($_.AvailableFreeSpace / 1GB)), (F ($_.TotalSize / 1GB)) })
+    $lines = @(('На системному диску {0} лишилось {1} ГБ вільного місця з {2} ГБ.' -f $sp.Drive, (F $sp.FreeGB '0.#'), (F $sp.SizeGB)), '',
+        'Що це означає: коли диск, з якого працює Windows, майже повний, вона гальмує й може зависати: їй ніде тримати файл підкачки, тимчасові файли й оновлення. Варто звільнити місце: «Параметри» → «Система» → «Памʼять» (тимчасові файли), видалити непотрібні програми, перенести фото й відео на інший диск.') +
+        $(if ($others.Count) { @('', 'Інші диски: ' + ($others -join '; ') + '.') } else { @() })
+    if (Send-Alert 'space' ('на диску {0} лишилось {1} ГБ' -f $sp.Drive, (F $sp.FreeGB '0.#')) $lines (Get-Date)) { $State.spaceLow = Format-Time (Get-Date) }
 }
 
 # ------------------------------------------------------------------ weekly cooling test
@@ -1724,6 +2024,9 @@ $LastCfg = $sw.Elapsed.TotalSeconds
 $LastSample = $null
 $LastLoop = $null
 $LastCrashCheck = -1e9
+$LastSpace = -1e9
+$Space = $null
+$LastDiskLog = -1e9
 # Updates: first check 3 min after the start, then every updateHours. Not in the test modes.
 $UpdOn = $HdLoaded -and -not $NoUpdate -and $RunMinutes -le 0 -and $ReportEveryMinutes -le 0
 $UpdEvery = 3600 * [math]::Max(1, [double]$Cfg.updateHours)
@@ -1754,6 +2057,9 @@ try {
             }
             $m = Get-Sample
             $LastCpuPct = $m.CpuPct
+            # free space of the system drive: every 10 min into that sample's row
+            $sp = $null
+            if ($el - $LastSpace -ge 600) { $LastSpace = $el; $sp = Get-SystemSpace; if ($sp) { $Space = $sp } }
             $idleSec = [HeatDiag.Native]::IdleSeconds()
             $isIdle = $idleSec -ge 300
             $top = @($m.Procs.GetEnumerator() | Where-Object { $_.Value.Cpu -ge 0.5 } | Sort-Object { $_.Value.Cpu } -Descending | Select-Object -First 3 |
@@ -1764,15 +2070,16 @@ try {
                 $m.MemFreeMB, $m.CommitPct, $m.PageReadsSec, $m.DiskBusyPct, $m.DiskLatMs, $m.DiskQueue, $m.DiskMBs, $Slow.Gpu.Max,
                 [HeatDiag.Native]::PowerSource(), [HeatDiag.Native]::BatteryPct(), [HeatDiag.Native]::BatterySaver(), $Slow.Mode,
                 [math]::Round($idleSec), [HeatDiag.Native]::ForegroundApp(), [HeatDiag.Watch]::TakeMaxLateMs(), [HeatDiag.Watch]::HungNow, $top, $m.TopIo, $m.TopMem,
-                $Slow.Gpu.Int, $Slow.Gpu.Dis, $Slow.Gpu.DisC, $Slow.Gpu.Top))
+                $Slow.Gpu.Int, $Slow.Gpu.Dis, $Slow.Gpu.DisC, $Slow.Gpu.Top, $m.DiskWrMBs, $(if ($sp) { [math]::Round($sp.FreeGB, 2) }), $(if ($sp) { [math]::Round($sp.SizeGB, 1) })))
             $plines = New-Object Collections.Generic.List[object]
             foreach ($kv in $m.Procs.GetEnumerator()) {
-                if ($kv.Value.Cpu -ge 0.5 -or $kv.Value.Io -ge 1) {
+                if ($kv.Value.Cpu -ge 0.5 -or $kv.Value.Io -ge 1 -or $kv.Value.Wr -ge 0.05) {
                     # one row per script/service of the program ("" = the rest), so sums by Name stay as before
-                    foreach ($pt in $kv.Value.Parts.GetEnumerator()) { $plines.Add(@($ts, $kv.Key, $pt.Value.Cpu, $pt.Value.Io, $isIdle, $pt.Key)) }
+                    foreach ($pt in $kv.Value.Parts.GetEnumerator()) { $plines.Add(@($ts, $kv.Key, $pt.Value.Cpu, $pt.Value.Io, $isIdle, $pt.Key, $pt.Value.Wr)) }
                 }
             }
             Add-DataLines 'procs' $ProcCols $now $plines
+            Add-WriteSample $m $now
             $LastSample = $now
             $State.lastSample = $ts
             if (-not $UpdConfirmed -and $HdLoaded) { $UpdConfirmed = $true; Confirm-HdUpdate $PSScriptRoot $UpdStage }
@@ -1796,8 +2103,14 @@ try {
             if ($el -ge 60 -and $el - $LastCrashCheck -ge 1800) { $LastCrashCheck = $el; Test-CrashAlert }
             Test-HeatAlerts
             Test-FreezeAlerts
+            Test-SpaceAlert
         } catch { Write-Log ('urgent letters: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber) }
 
+        # SSD health into disk-<date>.csv once an hour, with its urgent letters
+        if ($el -ge 60 -and $el - $LastDiskLog -ge 3600) {
+            $LastDiskLog = $el
+            try { Save-DiskHealth } catch { Write-Log ('disk log failed: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber) }
+        }
         if ($el - $LastNet -ge 300) { $LastNet = $el; try { Test-PoolConnections } catch { } }
         if ($el - $LastCfg -ge 300) { $LastCfg = $el; $Cfg = Read-MonitorConfig $ConfigPath }
         if ($UpdOn -and $Cfg.autoUpdate -ne $false -and $el - $LastUpd -ge $UpdEvery -and -not $SelfTest) {

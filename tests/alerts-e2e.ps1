@@ -1,6 +1,7 @@
 ﻿#requires -Version 5.1
 # End to end: the monitor reads a sensor file that says the CPU is at 101 °C with the fan standing still for over a
 # minute and puts two urgent letters into its outbox (nothing is sent). A second run within 6 hours adds none.
+# Only these two kinds are counted: a runner short of space on C: may add a 'space' letter, which is right.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $base = Join-Path ([IO.Path]::GetTempPath()) ('hd-alerts-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -53,10 +54,10 @@ try {
         if ($names -notcontains 'alert.txt' -or -not ($names -like 'sensors-*.csv')) { $fail += "$kind zip: $($names -join ', ')" }
     }
     $st = [IO.File]::ReadAllText((Join-Path $base 'state.json')) | ConvertFrom-Json
-    if ([int]$st.alertDayN -ne 2 -or -not $st.alertLast.hot -or -not $st.alertLast.fan) { $fail += 'state: ' + ($st | ConvertTo-Json -Compress) }
+    if ([int]$st.alertDayN -lt 2 -or -not $st.alertLast.hot -or -not $st.alertLast.fan) { $fail += 'state: ' + ($st | ConvertTo-Json -Compress) }
     # again within 6 hours: still hot, but no new letter
     $code = Invoke-Monitor 0.4
-    $n = @(Get-ChildItem -LiteralPath $outbox -Filter 'alert-*.zip').Count
+    $n = @(Get-ChildItem -LiteralPath $outbox -Filter 'alert-*.zip' | Where-Object { $_.Name -match '-(hot|fan)\.zip$' }).Count
     if ($n -ne 2) { $fail += "the second run added letters: $n in the outbox" }
     if ($fail.Count) { $fail | ForEach-Object { Write-Host ('FAIL ' + $_) }; exit 1 }
     'urgent letters end-to-end test passed'
