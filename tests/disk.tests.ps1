@@ -52,6 +52,9 @@ try {
         $dev = @(((& $smart --scan-open -j 2>$null) -join "`n" | ConvertFrom-Json).devices | Where-Object { $_.type -match 'nvme' -or $_.type -eq 'ata' })
         foreach ($d in $dev) {
             $h = ConvertFrom-SmartJson ((& $smart -i -A -j -d $d.type $d.name 2>$null) -join "`n" | ConvertFrom-Json) $d.name
+            # A cloud VM's virtual NVMe (GitHub runners: "MSFT NVMe Accelerator", "Microsoft NVMe Direct Disk")
+            # answers SMART with every lifetime counter at zero: nothing real to check there.
+            if ($h -and $h.WrittenGB -eq 0 -and $h.PowerOnHours -eq 0) { Write-Host ('skip this PC: {0} {1} has no lifetime counters (virtual disk)' -f $d.name, $h.Model); continue }
             if ($h) { Check ('this PC: {0} {1}, {2} TB written, {3}% used' -f $d.name, $h.Model, [math]::Round($h.WrittenGB / 1000, 1), $h.WearPct) ($h.Model -and $h.WrittenGB -gt 0 -and $null -ne $h.WearPct) ($h | Out-String) }
         }
     }
