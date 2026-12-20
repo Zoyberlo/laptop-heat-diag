@@ -29,9 +29,13 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\events.tests.ps1
 
-      - name: Urgent letters and the weekly cooling test
+      - name: Urgent letters, the weekly cooling test and maintenance advice
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\alerts.tests.ps1
+
+      - name: Sensor logger (per-core temperatures, per-minute peaks, header upgrade)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\sensors.tests.ps1
 
       - name: Disk writes, SSD health and free space
         shell: powershell

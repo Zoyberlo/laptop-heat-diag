@@ -536,3 +536,76 @@ function Get-SystemSpace {
 }
 # Little room left: under 10 GB, or under 10% of the drive (but not when that is still 50 GB or more, on a big disk).
 function Test-LowSpace([double]$FreeGB, [double]$SizeGB) { $FreeGB -lt 10 -or ($SizeGB -gt 0 -and $FreeGB / $SizeGB -lt 0.1 -and $FreeGB -lt 50) }
+
+# Maintenance advice (dust, thermal paste, fan) from full-load tests: the monitor's weekly cooling test or the one-off
+# check's stress test. $Tests: oldest first, hashtables with
+#   Time [datetime], Mode (Windows power mode), C (CPU °C at the end of the load), CIdle (°C just before it),
+#   W, WIdle (CPU watts), CPerW (optional, else from those), Src ('sensor' or 'zone'), Spread (°C between the hottest
+#   and the coolest main core under the load), Fan (rpm at the end of the load).
+# Heat per watt, (C - CIdle) / (W - WIdle): how many °C the CPU warms up for each watt of load. It is the state of the
+# cooling path itself (paste, heatsink, dust, fan), so a rise over the weeks means the cooling got worse, and a high
+# value means the heat leaves the chip badly. Trends compare tests in the same power mode only (fan curves differ).
+# Returns Lines (what was measured and what it means), Actions (what to do), Ok (measured and nothing to do).
+$CoolCpwHigh = 4.0      # °C/W: healthy laptops with a fan keep roughly 1-3.5 under full load
+$CoolCpwWorse = 1.15    # +15% heat per watt against the earlier tests in the same mode
+$CoolSpreadHigh = 15    # °C between the hottest and coolest main core under an even all-core load
+$CoolFanSlower = 0.85   # the fan 15% slower than before while the CPU is not cooler
+function Get-CoolingAdvice($Tests) {
+    $uk = [Globalization.CultureInfo]::GetCultureInfo('uk-UA')
+    $f = { param($v, $fmt = '0.#') ([double]$v).ToString($fmt, $uk) }
+    $res = @{ Lines = New-Object Collections.Generic.List[string]; Actions = New-Object Collections.Generic.List[string]; Ok = $false }
+    $all = @($Tests | Where-Object { $_ })
+    if (-not $all.Count) { $res.Lines.Add('Тестів під повним навантаженням ще не було, тож порадити нічого.'); return $res }
+    $cpwOf = {
+        param($t)
+        if ($null -ne $t.CPerW) { return [double]$t.CPerW }
+        if ($null -ne $t.C -and $null -ne $t.CIdle -and $null -ne $t.W -and $null -ne $t.WIdle -and ($t.W - $t.WIdle) -ge 3 -and $t.C -gt $t.CIdle) { return ($t.C - $t.CIdle) / ($t.W - $t.WIdle) }
+        $null
+    }
+    $median = { param($xs) $s = @($xs | Sort-Object); if ($s.Count) { $s[[int][math]::Floor(($s.Count - 1) / 2)] } else { $null } }
+    $last = $all[-1]
+    $prev = @($all | Select-Object -SkipLast 1 | Where-Object { [string]$_.Mode -eq [string]$last.Mode })
+    $dust = $false; $paste = $false; $fan = $false
+    $k = & $cpwOf $last
+    $measured = $false
+    if ($null -ne $k) {
+        $measured = $true
+        $src = if ($last.Src -eq 'zone') { ' (за термозоною ACPI, без датчика процесора, тож приблизно)' } else { '' }
+        $res.Lines.Add(('Нагрів на ват: {0} °C/Вт — процесор {1} → {2} °C, потужність {3} → {4} Вт{5}.' -f (& $f $k '0.0'), (& $f $last.CIdle), (& $f $last.C), (& $f $last.WIdle), (& $f $last.W), $src))
+        $pk = @($prev | ForEach-Object { & $cpwOf $_ } | Where-Object { $null -ne $_ })
+        if ($pk.Count) {
+            $med = & $median $pk
+            $ratio = $k / [math]::Max(0.1, $med)
+            if ($ratio -ge $CoolCpwWorse) { $dust = $true; $res.Lines.Add(('Це на {0}% більше, ніж у попередніх тестах у тому самому режимі ({1} °C/Вт): охолодження погіршилось. Так буває, коли забивається пилом радіатор чи вентилятор або висихає термопаста.' -f (& $f (($ratio - 1) * 100) '0'), (& $f $med '0.0'))) }
+            elseif ($ratio -le 1 / $CoolCpwWorse) { $res.Lines.Add(('Це краще, ніж у попередніх тестах у тому самому режимі ({0} °C/Вт).' -f (& $f $med '0.0'))) }
+            else { $res.Lines.Add(('Так само, як у попередніх тестах у тому самому режимі ({0} °C/Вт): охолодження не погіршилось.' -f (& $f $med '0.0'))) }
+        }
+        if ($k -ge $CoolCpwHigh) { $dust = $true; $res.Lines.Add(('{0} °C на кожен ват — багато: у справних ноутбуків з вентилятором це зазвичай до 3–3,5 °C/Вт. Тепло погано відходить від процесора.' -f (& $f $k '0.0'))) }
+    }
+    if ($null -ne $last.Spread) {
+        $measured = $true
+        if ($last.Spread -ge $CoolSpreadHigh) { $paste = $true; $res.Lines.Add(('Під рівним навантаженням найгарячіше ядро на {0} °C гарячіше за найхолодніше: тепло знімається з кристала нерівно. Схоже, термопаста висохла або лягла нерівно.' -f (& $f $last.Spread '0'))) }
+        else { $res.Lines.Add(('Різниця між ядрами під навантаженням {0} °C: паста прилягає рівно.' -f (& $f $last.Spread '0'))) }
+    }
+    if ($null -ne $last.Fan) {
+        if ($last.Fan -lt 100 -and $null -ne $last.C -and $last.C -ge 70) { $fan = $true; $res.Lines.Add(('Вентилятор не крутився під навантаженням ({0} °C).' -f (& $f $last.C '0'))) }
+        else {
+            $pf = @($prev | Where-Object { $null -ne $_.Fan -and $_.Fan -ge 100 })
+            if ($pf.Count) {
+                $medF = & $median @($pf | ForEach-Object { [double]$_.Fan })
+                $medC = & $median @($pf | Where-Object { $null -ne $_.C } | ForEach-Object { [double]$_.C })
+                if ($last.Fan -le $medF * $CoolFanSlower -and ($null -eq $medC -or $null -eq $last.C -or $last.C -ge $medC - 2)) {
+                    $fan = $true
+                    $res.Lines.Add(('Вентилятор тепер крутиться на {0}% повільніше, ніж у попередніх тестах ({1} проти {2} об/хв), хоча процесор не холодніший: пил у вентиляторі або зношений підшипник.' -f (& $f ((1 - $last.Fan / $medF) * 100) '0'), (& $f $last.Fan '0'), (& $f $medF '0')))
+                }
+            }
+        }
+    }
+    if ($dust -and $paste) { $res.Actions.Add('Почистити радіатор і вентилятор від пилу та замінити термопасту.') }
+    elseif ($dust) { $res.Actions.Add('Почистити радіатор і вентилятор від пилу. Якщо ноутбуку кілька років і термопасту не міняли, замінити й її.') }
+    elseif ($paste) { $res.Actions.Add('Замінити термопасту.') }
+    if ($fan) { $res.Actions.Add('Перевірити вентилятор: почистити від пилу; якщо шумить, тріщить чи гуде, змастити підшипник або замінити вентилятор.') }
+    if (-not $measured) { $res.Lines.Add('Даних замало для поради: потрібні температура процесора й потужність під навантаженням. Без датчиків температури (вкладка «Фоновий моніторинг» → «Встановити») їх часто немає.') }
+    $res.Ok = $measured -and -not $res.Actions.Count
+    $res
+}

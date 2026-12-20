@@ -13,7 +13,7 @@ function Check([string]$Name, [bool]$Ok, [string]$Got = '') {
 
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'monitor.ps1'), [ref]$null, [ref]$null)
 foreach ($n in 'Get-Num', 'F', 'Format-Dur', 'ConvertTo-Time', 'Format-Time', 'ConvertTo-CsvField', 'Import-Period', 'Test-OneOffActive',
-    'Update-SensorTail', 'Get-TailRun', 'Test-AlertAllowed', 'Get-ColStat', 'Get-SelfTestSection') {
+    'Update-SensorTail', 'Get-TailRun', 'Test-AlertAllowed', 'Get-ColStat', 'Get-SelfTestSection', 'Get-MaintenanceSection') {
     $fd = $ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $n }, $true) | Select-Object -First 1
     if (-not $fd) { throw "monitor.ps1 has no function $n" }
     . ([scriptblock]::Create($fd.Extent.Text))
@@ -149,9 +149,59 @@ try {
     $r = Get-SelfTestSection $From $To
     Check 'ACPI passive limit said' (($r.Lines -join ' ') -match 'Термозона ACPI пригальмовувала процесор: до 60% швидкості') ($r.Lines -join ' | ')
 
+    # ---- maintenance advice (columns added 2026-12-20: CIdle, CLoad, WIdle, CPerW, CSrc, SpreadC)
+    $r = Get-MaintenanceSection $From $To
+    Check 'rows without the new columns: not enough data, no advice' (($r.Lines -join ' ') -match 'Даних замало для поради' -and -not $r.Flags.Count) ($r.Lines -join ' | ')
+    $cols = 'Time,Sec,Status,Mode,W30,WLast,MHz,CpuC,CpuCMax,FanRpm,ZoneC,UnitsSec,Threads,PerfPct,LimitPct,PassivePct,Kpp37,CIdle,CLoad,WIdle,CPerW,CSrc,SpreadC'
+    $okRow = { param($t, $mode, $cIdle, $cLoad, $wIdle, $wl, $cpw, $src, $spread, $fan) '{0},180,ok,{1},15,{2},2000,{3},{4},{5},,1500,12,95,100,100,0,{6},{3},{7},{8},{9},{10}' -f $t, $mode, $wl, $cLoad, ($cLoad + 1), $fan, $cIdle, $wIdle, $cpw, $src, $spread }
+    Write-SelfTests @(
+        (& $okRow '2026-12-03 14:05:00' balanced 45 80 3 15 2.9 sensor 6 4800),
+        (& $okRow '2026-12-10 14:05:00' balanced 45 81 3 15 3 sensor 7 4800),
+        (& $okRow '2026-12-17 14:05:00' balanced 46 81 3 15 2.9 sensor 6 4850))
+    $r = Get-MaintenanceSection $From $To
+    $txt = $r.Lines -join "`n"
+    Write-Host ('     ' + ($r.Lines -join "`n     "))
+    Check 'healthy: heat per watt, same as before, cooling fine' ($txt -match 'Нагрів на ват: 2,9 °C/Вт — процесор 46 → 81 °C, потужність 3 → 15 Вт' -and $txt -match 'Так само, як у попередніх тестах' -and $txt -match 'Охолодження в нормі' -and -not $r.Flags.Count) $txt
+    Check 'healthy: even cores said' ($txt -match 'Різниця між ядрами під навантаженням 6 °C') $txt
+    Write-SelfTests @(
+        (& $okRow '2026-12-03 14:05:00' balanced 45 80 3 15 2.9 sensor '' 4800),
+        (& $okRow '2026-12-10 14:05:00' balanced 45 81 3 15 3 sensor '' 4800),
+        (& $okRow '2026-12-17 14:05:00' balanced 46 89 3 13 4.3 sensor '' 4900))
+    $r = Get-MaintenanceSection $From $To
+    $txt = $r.Lines -join "`n"
+    Check 'heat per watt up 48%: dust, flagged' ($txt -match 'на 48% більше, ніж у попередніх тестах у тому самому режимі \(2,9 °C/Вт\)' -and ($r.Flags -join ' ') -match 'Почистити радіатор і вентилятор від пилу' -and $r.Tag -eq 'обслуговування') (($r.Flags -join ' | ') + ' / ' + $txt)
+    Check 'heat per watt over 4: said' ($txt -match '4,3 °C на кожен ват — багато') $txt
+    Check 'AMD without per-core temperatures: no spread line' ($txt -notmatch 'ядрами|ядро') $txt
+    $r2 = Get-MaintenanceSection ([datetime]'2026-12-18 17:00') ([datetime]'2026-12-19 17:00')
+    Check 'old test: advice shown, not flagged again' (($r2.Lines -join ' ') -match 'Що зробити' -and -not $r2.Flags.Count) ($r2.Flags -join ' | ')
+    Write-SelfTests @((& $okRow '2026-12-17 14:05:00' balanced 50 90 4 30 1.5 sensor 18 5200))
+    $r = Get-MaintenanceSection $From $To
+    Check 'cores 18 °C apart: thermal paste' (($r.Lines -join ' ') -match 'найгарячіше ядро на 18 °C гарячіше' -and ($r.Flags -join ' ') -match 'Замінити термопасту\.' -and ($r.Flags -join ' ') -notmatch 'пилу') ($r.Flags -join ' | ')
+    Write-SelfTests @(
+        (& $okRow '2026-12-03 14:05:00' balanced 45 84 3 15 3.2 sensor 6 5000),
+        (& $okRow '2026-12-10 14:05:00' balanced 45 84 3 15 3.2 sensor 6 5000),
+        (& $okRow '2026-12-17 14:05:00' balanced 45 85 3 15 3.3 sensor 6 4000))
+    $r = Get-MaintenanceSection $From $To
+    Check 'fan 20% slower at the same heat: fan advice' (($r.Lines -join ' ') -match 'Вентилятор тепер крутиться на 20% повільніше' -and ($r.Flags -join ' ') -match 'Перевірити вентилятор' -and ($r.Flags -join ' ') -notmatch 'радіатор') ($r.Flags -join ' | ')
+    Write-SelfTests @((& $okRow '2026-12-17 14:05:00' balanced 45 85 3 15 3.3 sensor '' 0))
+    $r = Get-MaintenanceSection $From $To
+    Check 'fan standing at 85 °C: fan advice' (($r.Lines -join ' ') -match 'Вентилятор не крутився під навантаженням \(85 °C\)' -and ($r.Flags -join ' ') -match 'Перевірити вентилятор') ($r.Lines -join ' | ')
+    Write-SelfTests @(
+        (& $okRow '2026-12-10 14:05:00' balanced 40 62 3 15 1.8 zone '' ''),
+        (& $okRow '2026-12-17 14:05:00' performance 40 70 3 20 1.8 zone '' ''))
+    $r = Get-MaintenanceSection $From $To
+    $txt = $r.Lines -join "`n"
+    Check 'ACPI zone: said it is approximate; other mode not compared' ($txt -match 'за термозоною ACPI' -and $txt -notmatch 'попередніх тестах' -and $txt -match 'Охолодження в нормі') $txt
+    $a = Get-CoolingAdvice @(@{ Time = Get-Date; Mode = ''; C = $null; CIdle = $null; W = 15; WIdle = 3; Spread = $null; Fan = $null })
+    Check 'one-off without temperatures: no advice' (($a.Lines -join ' ') -match 'Даних замало' -and -not $a.Actions.Count -and -not $a.Ok) ($a.Lines -join ' | ')
+    $a = Get-CoolingAdvice @(@{ Time = Get-Date; Mode = ''; C = 92; CIdle = 45; W = 14; WIdle = 3; Spread = $null; Fan = 5600 })
+    Check 'one-off: heat per watt computed from C and W' (($a.Lines -join ' ') -match 'Нагрів на ват: 4,3 °C/Вт' -and ($a.Actions -join ' ') -match 'пилу') ($a.Lines -join ' | ')
+
     Remove-Item -LiteralPath $SelfTestPath
     $r = Get-SelfTestSection $From $To
     Check 'no test yet: when it will run' (($r.Lines -join ' ') -match 'Ще не було') ($r.Lines -join ' | ')
+    $r = Get-MaintenanceSection $From $To
+    Check 'no test yet: advice after the first one' (($r.Lines -join ' ') -match 'після першого тесту охолодження' -and -not $r.Flags.Count) ($r.Lines -join ' | ')
 } finally { Remove-Item -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue }
 
 if ($fail) { Write-Host "$fail check(s) failed" -ForegroundColor Red; exit 1 }

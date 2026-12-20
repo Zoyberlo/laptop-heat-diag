@@ -1,6 +1,6 @@
 # Sensors through LibreHardwareMonitorLib (MPL-2.0, tools\lhm) and the PawnIO driver:
-# real CPU temperature (AMD Tctl/Tdie, Intel package), package power, core clocks, and on ThinkPads
-# the fan speed and an EC temperature read from the embedded controller (read-only).
+# real CPU temperature (AMD Tctl/Tdie, Intel package), per-core temperatures, package power, core clocks, and on
+# ThinkPads the fan speed and the temperature sensors of the embedded controller (read-only).
 # Needs admin rights: the PawnIO device opens only for elevated processes.
 # Dot-sourced by sensors.ps1 (the background logger) and heat-diag.ps1 (the one-off check). Functions only.
 
@@ -46,6 +46,8 @@ public static class HeatDiagLhmResolve {
         Model    = ('{0} {1}' -f $prod.Vendor, $prod.Version).Trim()
         EcType   = $ecType
         EcFails  = 0
+        EcxFails = 0                      # the once-a-minute read of all EC temperature sensors
+        EcxAt    = [datetime]::MinValue
         Version  = $asm.GetName().Version.ToString()
     }
 }
@@ -93,7 +95,48 @@ function Read-LhmSample($L) {
             $L.EcFails = 0
         } catch { $L.EcFails++ }
     }
+
+    # More detail, in its own try so a failure here never costs the readings above: per-core temperatures (the
+    # hottest core and the spread between cores), every CPU temperature sensor for the per-minute file, and on a
+    # ThinkPad once a minute all EC temperature sensors: 0x78-0x7F and 0xC0-0xC7, as thinkpad_acpi reads them. Read-only.
+    $r.CoreMaxC = $null; $r.CoreMinC = $null; $r.CoreAvgC = $null; $r.EcTemps = ''; $r.All = [ordered]@{}
+    try {
+        $cs = Get-CoreStats $temps
+        if ($cs) { $r.CoreMaxC = $cs.Max; $r.CoreMinC = $cs.Min; $r.CoreAvgC = $cs.Avg }
+        foreach ($k in @($temps.Keys | Sort-Object)) {
+            if ($k -notmatch 'Distance to TjMax|^Core (Max|Average)$' -and $temps[$k] -gt 0 -and $temps[$k] -lt 125) { $r.All[$k] = [math]::Round($temps[$k], 1) }
+        }
+        if ($null -ne $r.FanRpm) { $r.All['Fan (EC), rpm'] = $r.FanRpm }
+        if ($L.EcType -and $L.EcxFails -lt 10 -and ((Get-Date) - $L.EcxAt).TotalSeconds -ge 55) {
+            $L.EcxAt = Get-Date
+            try {
+                $regs = [uint16[]]((0x78..0x7F) + (0xC0..0xC7))
+                $buf = New-Object byte[] $regs.Length
+                $ec = [Activator]::CreateInstance($L.EcType)
+                try { $ec.Read($regs, $buf) } finally { $ec.Dispose() }
+                $parts = New-Object Collections.Generic.List[string]
+                for ($i = 0; $i -lt $regs.Length; $i++) {
+                    $v = [int]$buf[$i]
+                    if ($v -gt 0 -and $v -lt 128) { $n = '{0:X2}' -f [int]$regs[$i]; $parts.Add(('{0}={1}' -f $n, $v)); $r.All[('EC 0x' + $n)] = $v }   # 0x80 and up: no sensor
+                }
+                $r.EcTemps = $parts -join ';'
+                $L.EcxFails = 0
+            } catch { $L.EcxFails++ }
+        }
+    } catch { }
     $r
+}
+
+# Per-core temperatures of the main cores: the P-cores of a hybrid Intel, otherwise every "Core #N". E-cores run
+# cooler by design, so mixing them in would look like uneven contact. $null with fewer than 2 such cores (most AMD
+# laptops report one temperature for the whole chip).
+function Get-CoreStats($Temps) {
+    $pick = { param($rx) @($Temps.Keys | Where-Object { $_ -match $rx } | ForEach-Object { [double]$Temps[$_] } | Where-Object { $_ -gt 0 -and $_ -lt 125 }) }
+    $p = & $pick '^(P-Core|Core) #\d+$'
+    if ($p.Count -lt 2) { $p = & $pick '^E-Core #\d+$' }
+    if ($p.Count -lt 2) { return $null }
+    $m = $p | Measure-Object -Maximum -Minimum -Average
+    @{ Max = [math]::Round($m.Maximum, 1); Min = [math]::Round($m.Minimum, 1); Avg = [math]::Round($m.Average, 1) }
 }
 
 # Every sensor LHM sees, for the report archive (shows what this laptop offers).

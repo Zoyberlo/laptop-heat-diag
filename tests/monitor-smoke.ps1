@@ -26,7 +26,7 @@ try {
     if ($txt.Count) {
         $report = [IO.File]::ReadAllText($txt[0].FullName)
         Write-Host '--- report (start)'; Write-Host ($report.Substring(0, [math]::Min(1500, $report.Length)))
-        foreach ($need in 'ЗАГАЛОМ', 'Версія програми', 'ХТО НАВАНТАЖУВАВ ПРОЦЕСОР', 'ТЕСТ ОХОЛОДЖЕННЯ') { if (-not $report.Contains($need)) { $fail += "the report has no '$need'" } }
+        foreach ($need in 'ЗАГАЛОМ', 'Версія програми', 'ХТО НАВАНТАЖУВАВ ПРОЦЕСОР', 'ТЕСТ ОХОЛОДЖЕННЯ', 'ОБСЛУГОВУВАННЯ') { if (-not $report.Contains($need)) { $fail += "the report has no '$need'" } }
     } else { $fail += 'no report text' }
     $rows = @(Get-ChildItem -LiteralPath (Join-Path $base 'data') -Filter 'samples-*.csv' -ErrorAction SilentlyContinue | ForEach-Object { Import-Csv -LiteralPath $_.FullName })
     if ($rows.Count -lt 8) { $fail += "only $($rows.Count) samples in 1.5 min" }
@@ -50,7 +50,7 @@ try {
     $stFile = Join-Path $base 'data\selftest.csv'
     $st = @(Import-Csv -LiteralPath $stFile -ErrorAction SilentlyContinue)
     if ($st.Count -lt 2 -or $st[-1].Status -notmatch '^(ok|aborted: user)$') { $fail += 'no cooling test row' } else { Write-Host ('cooling test: ' + ($st[-1].PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ') }
-    if ((Test-Path -LiteralPath $stFile) -and ([IO.File]::ReadAllLines($stFile)[0] -notmatch ',PerfPct,LimitPct,PassivePct,Kpp37$')) { $fail += 'selftest.csv did not get the throttling columns' }
+    if ((Test-Path -LiteralPath $stFile) -and ([IO.File]::ReadAllLines($stFile)[0] -notmatch ',PerfPct,LimitPct,PassivePct,Kpp37,CIdle,CLoad,WIdle,CPerW,CSrc,SpreadC$')) { $fail += 'selftest.csv did not get the throttling and maintenance columns' }
     if ($st.Count -ge 2 -and $st[-1].Status -eq 'ok' -and -not $st[-1].PerfPct -and @($rows | Where-Object { $_.PerfPct }).Count) { $fail += 'cooling test row without PerfPct' }
     if (-not (Test-Path -LiteralPath (Join-Path $base 'data\README.md'))) { $fail += 'no README.md in the data folder' }
     if ($zip.Count) {

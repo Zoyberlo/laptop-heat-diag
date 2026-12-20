@@ -1,6 +1,7 @@
 # Background sensor logger (elevated). Installed by sensors-setup.ps1 into C:\Program Files\HeatDiag and started
-# at logon by the task "HeatDiag Sensors". Every 10 s it appends CPU temperature, package power, top core clock
-# and (ThinkPad) fan speed to <UserBase>\data\sensors-yyyy-MM-dd.csv, which monitor.ps1 reads for the daily report.
+# at logon by the task "HeatDiag Sensors". Every 10 s it appends CPU temperature, package power, top core clock,
+# the hottest/coolest core and (ThinkPad) fan speed to <UserBase>\data\sensors-yyyy-MM-dd.csv, which monitor.ps1 reads
+# for the daily report; every minute the peak of each temperature sensor goes to temps-yyyy-MM-dd.csv.
 # Stops on <UserBase>\sensors-stop.flag, or when <UserBase> is gone (monitoring was switched off).
 param(
     [Parameter(Mandatory = $true)][string]$UserBase,
@@ -22,7 +23,10 @@ $DataDir = Join-Path $UserBase 'data'
 $StatePath = Join-Path $UserBase 'sensors-state.json'
 $LogPath = Join-Path $UserBase 'sensors.log'
 $StopFlag = Join-Path $UserBase 'sensors-stop.flag'
-$Cols = 'Time', 'CpuC', 'PkgW', 'CpuMHz', 'FanRpm', 'EcC', 'Limits'
+$Cols = 'Time', 'CpuC', 'PkgW', 'CpuMHz', 'FanRpm', 'EcC', 'Limits', 'CoreMaxC', 'CoreMinC', 'CoreAvgC', 'EcTemps'
+# temps-yyyy-MM-dd.csv: every temperature sensor and the fan, the highest value of each minute (long format: the
+# sensors differ from laptop to laptop)
+$TempCols = 'Time', 'Sensor', 'Max'
 
 # This process is elevated but writes into a folder the user owns: refuse links there, so nothing can redirect
 # an elevated write to a system file. Test-PlainPath rejects junctions/symlinks on the way; HeatDiagSafeFile checks
@@ -92,6 +96,48 @@ function ConvertTo-Field($V) {
     if ($s -match '[",\r\n]') { return '"' + $s.Replace('"', '""') + '"' }
     $s
 }
+# A day file begun by an older version has fewer columns (new ones are only ever appended): give it the new header
+# once, so its old rows read with the new columns empty.
+$HeaderDone = @{}
+function Update-CsvHeader([string]$Path, [string]$Head) {
+    if ($script:HeaderDone[$Path]) { return }
+    $script:HeaderDone[$Path] = $true
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $text = [IO.File]::ReadAllText($Path)
+        $nl = $text.IndexOf("`r`n")
+        if ($nl -lt 0) { return }
+        $first = $text.Substring(0, $nl).TrimStart([char]0xFEFF)
+        if ($first -ne $Head -and $Head.StartsWith($first + ',')) { [HeatDiagSafeFile]::Replace($Path, $Head + $text.Substring($nl), $true) }
+    } catch { Write-Log ('header update failed: ' + $_.Exception.Message) }
+}
+
+# The highest value of each sensor within the current minute; written out when the minute changes.
+$Peak = [ordered]@{}
+$PeakMin = ''
+function Add-TempPeaks($All, [datetime]$Now) {
+    $m = $Now.ToString('yyyy-MM-dd HH:mm', $Inv)
+    if ($script:PeakMin -and $m -ne $script:PeakMin) { Save-TempPeaks }
+    $script:PeakMin = $m
+    foreach ($k in @($All.Keys)) {
+        $v = [double]$All[$k]
+        if (-not $script:Peak.Contains($k) -or $v -gt $script:Peak[$k]) { $script:Peak[$k] = $v }
+    }
+}
+function Save-TempPeaks {
+    if (-not $script:Peak.Count -or -not $script:PeakMin) { return }
+    try {
+        $path = Join-Path $DataDir ('temps-{0}.csv' -f $script:PeakMin.Substring(0, 10))
+        if (Test-PlainPath $path) {
+            $t = $script:PeakMin + ':00'
+            $sb = New-Object Text.StringBuilder
+            foreach ($k in $script:Peak.Keys) { [void]$sb.Append($t).Append(',').Append((ConvertTo-Field ([string]$k))).Append(',').Append((ConvertTo-Field $script:Peak[$k])).Append("`r`n") }
+            [HeatDiagSafeFile]::Append($path, (($TempCols -join ',') + "`r`n"), $sb.ToString(), $true)
+        }
+    } catch { Write-Log ('temps file failed: ' + $_.Exception.Message) }
+    $script:Peak.Clear()
+}
+
 function Save-State([hashtable]$S) {
     try {
         if (-not (Test-PlainPath $StatePath)) { return }
@@ -165,9 +211,11 @@ try {
             $r = Read-LhmSample $L
             $path = Join-Path $DataDir ('sensors-{0}.csv' -f $now.ToString('yyyy-MM-dd', $Inv))
             if (Test-PlainPath $path) {
-                $line = (@($now.ToString('yyyy-MM-dd HH:mm:ss', $Inv), $r.CpuC, $r.PkgW, $r.CpuMHz, $r.FanRpm, $r.EcC, $r.Limits) | ForEach-Object { ConvertTo-Field $_ }) -join ','
+                Update-CsvHeader $path ($Cols -join ',')
+                $line = (@($now.ToString('yyyy-MM-dd HH:mm:ss', $Inv), $r.CpuC, $r.PkgW, $r.CpuMHz, $r.FanRpm, $r.EcC, $r.Limits, $r.CoreMaxC, $r.CoreMinC, $r.CoreAvgC, $r.EcTemps) | ForEach-Object { ConvertTo-Field $_ }) -join ','
                 [HeatDiagSafeFile]::Append($path, (($Cols -join ',') + "`r`n"), ($line + "`r`n"), $true)
             } else { $State.error = 'refused to write: the data folder is a link' }
+            if ($r.All) { Add-TempPeaks $r.All $now }
             $State.lastSample = $now.ToString('yyyy-MM-dd HH:mm:ss', $Inv)
             $State.cpuC = $r.CpuC; $State.fanRpm = $r.FanRpm
             if ($null -eq $r.CpuC) {
@@ -195,6 +243,7 @@ try {
         Start-Sleep -Milliseconds $wait
     }
 } finally {
+    Save-TempPeaks
     Close-Lhm $L
     $State.lastSample = ''
     Save-State $State

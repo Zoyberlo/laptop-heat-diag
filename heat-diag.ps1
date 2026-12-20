@@ -1600,6 +1600,10 @@ while ($true) {
         TopCpu       = ($top | ForEach-Object { '{0}({1})={2}' -f $_.Name, $_.Pid, (Num $_.Cpu 1) }) -join ' '
         TopIo        = ($topIo | ForEach-Object { '{0}({1})={2}MB/s' -f $_.Name, $_.Pid, (Num $_.IoMBs 1) }) -join ' '
         TzDetail     = $m.TzDetail
+        CoreMaxC     = if ($lh) { Num $lh.CoreMaxC 1 } else { '' }
+        CoreMinC     = if ($lh) { Num $lh.CoreMinC 1 } else { '' }
+        CoreAvgC     = if ($lh) { Num $lh.CoreAvgC 1 } else { '' }
+        EcTemps      = if ($lh) { [string]$lh.EcTemps } else { '' }
     }
     $row | Export-Csv -Path $SamplesCsv -NoTypeInformation -Encoding UTF8 -Append
     $Rows.Add($row)
@@ -1933,6 +1937,36 @@ if ($StressRows.Count -ge 4) {
     if ($StressCfg.Power -eq 'battery') { Info 'Стрес-тест ішов від батареї: обмеження живлення там нижчі, ніж від зарядки, тож частота мало що каже про охолодження. Повторіть його на зарядці.' }
 }
 elseif ($PhaseInfo['stress']) { Info 'Стрес-тест був закороткий, щоб робити висновки (менше 4 замірів).' }
+
+# --- maintenance (dust, thermal paste, fan) from the stress test: heat per watt against the quiet part of the
+# observation, the spread between cores, the fan (Get-CoolingAdvice in mailer.ps1, the same as the daily report)
+$MaintLines = New-Object System.Collections.Generic.List[string]
+if ($StressRows.Count -ge 4 -and (Get-Command Get-CoolingAdvice -ErrorAction SilentlyContinue)) {
+    try {
+        $obsAll = @($AllRows | Where-Object { $_.Phase -eq 'observe' -and $_.CpuPct -ne '' })
+        $obs = @($obsAll | Where-Object { [double]$_.CpuPct -le 10 })
+        if (-not $obs.Count -and $obsAll.Count) { $obs = @($obsAll | Sort-Object { [double]$_.CpuPct } | Select-Object -First ([math]::Max(3, [int]($obsAll.Count * 0.2)))) }
+        $endSec = [double]$StressRows[-1].PhaseSec
+        $lateM = @($StressRows | Where-Object { [double]$_.PhaseSec -ge $endSec - 120 })
+        $useSens = @($lateM | Where-Object { $_.CpuC -ne '' }).Count -and @($obs | Where-Object { $_.CpuC -ne '' }).Count
+        $tcol = if ($useSens) { 'CpuC' } elseif ($tzReal) { 'TzMaxC' } else { '' }
+        $mt = @{ Time = Get-Date; Mode = ''; Src = $(if ($useSens) { 'sensor' } else { 'zone' }); C = $null; CIdle = $null; Spread = $null; Fan = $null }
+        if ($tcol) { $mt.C = (Get-ColStat $lateM $tcol).Avg; $mt.CIdle = (Get-ColStat $obs $tcol).Avg }
+        $mt.W = (Get-ColStat $lateM 'PkgW').Avg; $mt.WIdle = (Get-ColStat $obs 'PkgW').Avg
+        $sp = @($lateM | Where-Object { $_.CoreMaxC -ne '' -and $_.CoreMinC -ne '' } | ForEach-Object { [double]$_.CoreMaxC - [double]$_.CoreMinC })
+        if ($sp.Count) { $mt.Spread = ($sp | Measure-Object -Average).Average }
+        $fs = Get-ColStat $lateM 'FanRpm'
+        if ($fs) { $mt.Fan = $fs.Avg }
+        $adv = Get-CoolingAdvice @($mt)
+        foreach ($x in $adv.Lines) { $MaintLines.Add($x) }
+        if ($adv.Actions.Count) {
+            $MaintLines.Add('Що зробити:')
+            foreach ($x in $adv.Actions) { $MaintLines.Add('  → ' + $x) }
+            Flag ('Обслуговування: ' + ($adv.Actions -join ' ') + ' Чому — у розділі «Обслуговування».')
+        } elseif ($adv.Ok) { $MaintLines.Add('Охолодження в нормі: чистити чи міняти термопасту зараз не потрібно.') }
+    } catch { $Notes.Add('Порада щодо обслуговування: ' + $_.Exception.Message) }
+}
+
 if ($MemTest) {
     $gb = Num ($MemTest.CheckedMB / 1024) 1
     $StressLines.Add(('Перевірка памʼяті: ділянка {0} МБ, прочитано {1} ГБ, повних проходів {2}, помилок {3} {4}' -f $MemTest.AllocMB, $gb, $MemTest.Passes, $MemTest.Errors, $MemTest.FirstErrors))
@@ -2094,6 +2128,11 @@ $L.Add('')
 if ($StressLines.Count) {
     $L.Add('=== Стрес-тест: усі потоки процесора на повну + перевірка памʼяті ===')
     foreach ($x in $StressLines) { $L.Add($x) }
+    $L.Add('')
+}
+if ($MaintLines.Count) {
+    $L.Add('=== Обслуговування: пил, термопаста, вентилятор (за стрес-тестом) ===')
+    foreach ($x in $MaintLines) { $L.Add($x) }
     $L.Add('')
 }
 $L.Add(('=== Спостереження (звичайна робота, потім простій): замірів: {0}, {1} - {2}, кожні {3} с, режим {4}, живлення: {5} ===' -f $N, (Format-When $SampleStart 'HH:mm:ss'), (Format-When $SampleEnd 'HH:mm:ss'), $Effective, $Mode, $PowerStates))

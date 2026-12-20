@@ -581,6 +581,36 @@ try { $CpuName = ([string](Get-CimInstance Win32_Processor -ErrorAction Stop | S
 # best-performance mode on a healthy unit.
 $RefSustainedW = if (($ModelText -match 'T14s Gen 1' -or $ModelType -match '^20U[HJ]') -and $CpuName -match 'AMD') { 18.0 } else { $null }
 
+# Maintenance advice from the weekly cooling tests (Get-CoolingAdvice in mailer.ps1): heat per watt and its trend,
+# the spread between cores, the fan. A fresh test in the period that calls for something is also a flag.
+function Get-MaintenanceSection([datetime]$From, [datetime]$To) {
+    $res = @{ Lines = New-Object Collections.Generic.List[string]; Flags = New-Object Collections.Generic.List[string]; Tag = '' }
+    $all = @()
+    if (Test-Path -LiteralPath $SelfTestPath) { try { $all = @(Import-Csv -LiteralPath $SelfTestPath -Encoding UTF8 | Where-Object { $_.Status -eq 'ok' }) } catch { } }
+    if (-not $all.Count) {
+        $res.Lines.Add('Порада зʼявиться після першого тесту охолодження (він іде сам раз на тиждень).')
+        return $res
+    }
+    $tests = @($all | ForEach-Object {
+            $src = [string]$_.CSrc
+            @{ Time = (ConvertTo-Time ([string]$_.Time)); Mode = [string]$_.Mode; Src = $src
+                C = $(if ($null -ne (Get-Num $_.CLoad)) { Get-Num $_.CLoad } elseif ($null -ne (Get-Num $_.CpuC)) { Get-Num $_.CpuC } else { $null })
+                CIdle = (Get-Num $_.CIdle); W = (Get-Num $_.WLast); WIdle = (Get-Num $_.WIdle); CPerW = (Get-Num $_.CPerW)
+                Spread = (Get-Num $_.SpreadC); Fan = (Get-Num $_.FanRpm) }
+        } | Where-Object { $_.Time })
+    if (-not $tests.Count) { return $res }
+    $adv = Get-CoolingAdvice $tests
+    $lt = $tests[-1].Time
+    $res.Lines.Add(('За тестом {0}{1}:' -f $lt.ToString('dd.MM HH:mm', $Inv), $(if ($tests.Count -gt 1) { ' (тестів усього: {0})' -f $tests.Count } else { '' })))
+    foreach ($x in $adv.Lines) { $res.Lines.Add('  ' + $x) }
+    if ($adv.Actions.Count) {
+        $res.Lines.Add('Що зробити:')
+        foreach ($x in $adv.Actions) { $res.Lines.Add('  → ' + $x) }
+        if ($lt -ge $From -and $lt -lt $To) { $res.Flags.Add('Обслуговування: ' + ($adv.Actions -join ' ')); $res.Tag = 'обслуговування' }
+    } elseif ($adv.Ok) { $res.Lines.Add('Охолодження в нормі: чистити чи міняти термопасту зараз не потрібно.') }
+    $res
+}
+
 # The weekly cooling test in the daily report: the latest result next to the earlier ones in the same power mode, and
 # what it means. Flags only for a test inside the report's period, so a finding is not repeated every day.
 function Get-SelfTestSection([datetime]$From, [datetime]$To) {
@@ -912,8 +942,8 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     # ACPI thermal zone, which on many laptops is fake or flat.
     $sens = Import-Period 'sensors' $From $To 'Time'
     $sn = @{ cMax = $null; cMaxAt = ''; cSum = 0.0; cN = 0; allN = 0; tMax = $null; tMaxAt = ''; c90 = 0; c95 = 0; wMax = $null; wSum = 0.0; wN = 0; mhzMax = $null
-        fanN = 0; fanMin = $null; fanMax = $null; fanSum = 0.0; fan0 = 0; fan0Hot = 0; fanFullHot = 0; ecMax = $null }
-    $sensHour = @{}; $limMax = [ordered]@{}
+        fanN = 0; fanMin = $null; fanMax = $null; fanSum = 0.0; fan0 = 0; fan0Hot = 0; fanFullHot = 0; ecMax = $null; coreMax = $null; coreMaxAt = '' }
+    $sensHour = @{}; $limMax = [ordered]@{}; $ecRegMax = @{}
     $sT = New-Object 'Collections.Generic.List[long]'; $sC = New-Object 'Collections.Generic.List[object]'; $sF = New-Object 'Collections.Generic.List[object]'
     $sH = New-Object 'Collections.Generic.List[bool]'   # row taken during the one-off check's stress test / cool-down
     $fan0Runs = New-Object Collections.Generic.List[object]
@@ -948,6 +978,10 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             if ($null -ne $w) { $sn.wSum += $w; $sn.wN++; if ($null -eq $sn.wMax -or $w -gt $sn.wMax) { $sn.wMax = $w } }
             if ($null -ne $mhz -and ($null -eq $sn.mhzMax -or $mhz -gt $sn.mhzMax)) { $sn.mhzMax = $mhz }
             if ($null -ne $ec -and $ec -gt 0 -and $ec -lt 128 -and ($null -eq $sn.ecMax -or $ec -gt $sn.ecMax)) { $sn.ecMax = $ec }
+            # the hottest core (outside the program's own load) and every EC sensor of a ThinkPad (once a minute)
+            $hc = Get-Num $r.CoreMaxC
+            if ($null -ne $hc -and -not $sH[$i] -and ($null -eq $sn.coreMax -or $hc -gt $sn.coreMax)) { $sn.coreMax = $hc; $sn.coreMaxAt = [string]$r.Time }
+            if ($r.EcTemps) { foreach ($kv in ([string]$r.EcTemps -split ';')) { $p = $kv -split '=', 2; $v = Get-Num $p[1]; if ($p.Count -eq 2 -and $null -ne $v -and (-not $ecRegMax.ContainsKey($p[0]) -or $v -gt $ecRegMax[$p[0]])) { $ecRegMax[$p[0]] = $v } } }
             foreach ($kv in ([string]$r.Limits -split ';')) {
                 $p = $kv -split '=', 2
                 if ($p.Count -eq 2 -and $p[0].Trim()) { $v = Get-Num $p[1]; if ($null -ne $v -and (-not $limMax.Contains($p[0].Trim()) -or $v -gt $limMax[$p[0].Trim()])) { $limMax[$p[0].Trim()] = $v } }
@@ -1311,6 +1345,9 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     foreach ($x in $stSec.Flags) { $flags.Add($x) }
     foreach ($x in $stSec.Oks) { $oks.Add($x) }
     if ($stSec.Tag -and -not @($tags | Where-Object { $_ -like ($stSec.Tag + '*') }).Count) { $tags.Add($stSec.Tag) }
+    $mtSec = Get-MaintenanceSection $From $To
+    foreach ($x in $mtSec.Flags) { $flags.Add($x) }
+    if ($mtSec.Tag) { $tags.Add($mtSec.Tag) }
 
     # ---- SSD writes, wear and free space
     $dsk = Get-DiskSection $From $To $rows $crashes.Count
@@ -1385,7 +1422,9 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             if ($sn.fan0) { $still = '; стояв {0}% часу' -f (F ($sn.fan0 / $sn.fanN * 100)); if ($sn.fan0Hot) { $still += ', з них {0}, коли процесор мав 70+ °C' -f (& $sdur $sn.fan0Hot) } }
             $L.Add(('Вентилятор: від {0} до {1} об/хв, у середньому {2}{3}.' -f (F $sn.fanMin), (F $sn.fanMax), (F ($sn.fanSum / $sn.fanN)), $still))
         } else { $L.Add('Вентилятор: обертів не видно (це не ThinkPad або контролер не відповів).') }
-        if ($null -ne $sn.ecMax) { $L.Add(('Датчик контролера плати (EC): до {0} °C.' -f (F $sn.ecMax))) }
+        if ($null -ne $sn.coreMax) { $L.Add(('Найгарячіше ядро: до {0} °C ({1}). Різницю між ядрами під повним навантаженням показує тест охолодження.' -f (F $sn.coreMax), $sn.coreMaxAt.Substring(11, 5))) }
+        if ($ecRegMax.Count) { $L.Add('Датчики контролера ThinkPad (EC), найвищі за період: ' + ((@($ecRegMax.Keys | Sort-Object | ForEach-Object { '0x{0} {1} °C' -f $_, (F $ecRegMax[$_]) })) -join ', ') + '. Що який означає, залежить від моделі (див. README.md).') }
+        elseif ($null -ne $sn.ecMax) { $L.Add(('Датчик контролера плати (EC): до {0} °C.' -f (F $sn.ecMax))) }
         if ($limMax.Count) { $L.Add('Ліміти процесора, найбільші значення: ' + ((@($limMax.Keys | ForEach-Object { '{0} {1}' -f $_, (F $limMax[$_] '0.#') })) -join ', ') + '.') }
         $L.Add(('Записів датчиків: {0}, разом {1}.' -f $sens.Count, (Format-Dur ($sens.Count * $sIv))))
     }
@@ -1393,6 +1432,11 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('')
         $L.Add('ТЕСТ ОХОЛОДЖЕННЯ (раз на тиждень: 3 хв повного навантаження, коли ноутбук від мережі й ним не користуються)')
         foreach ($x in $stSec.Lines) { $L.Add($x) }
+    }
+    if ($mtSec.Lines.Count) {
+        $L.Add('')
+        $L.Add('ОБСЛУГОВУВАННЯ (пил, термопаста, вентилятор; за тестами охолодження)')
+        foreach ($x in $mtSec.Lines) { $L.Add($x) }
     }
     if ($dsk.Lines.Count) {
         $L.Add('')
@@ -1516,7 +1560,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     try {
         [IO.File]::WriteAllText((Join-Path $stage 'summary.txt'), $body, $Utf8Bom)
         for ($d = $From.Date; $d -le $To.Date; $d = $d.AddDays(1)) {
-            foreach ($k in 'samples', 'procs', 'episodes', 'sensors', 'oneoff', 'disk') {
+            foreach ($k in 'samples', 'procs', 'episodes', 'sensors', 'temps', 'oneoff', 'disk') {
                 $p = Join-Path $DataDir ('{0}-{1}.csv' -f $k, $d.ToString('yyyy-MM-dd', $Inv))
                 if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage }
             }
@@ -1727,7 +1771,7 @@ function Send-Alert([string]$Kind, [string]$What, [string[]]$Lines, [datetime]$A
     try {
         [IO.File]::WriteAllText((Join-Path $stage 'alert.txt'), $body, $Utf8Bom)
         foreach ($d in @($At.Date, $now.Date | Sort-Object -Unique)) {
-            foreach ($k in 'samples', 'sensors', 'episodes', 'oneoff', 'procs', 'disk') {
+            foreach ($k in 'samples', 'sensors', 'temps', 'episodes', 'oneoff', 'procs', 'disk') {
                 $p = Join-Path $DataDir ('{0}-{1}.csv' -f $k, $d.ToString('yyyy-MM-dd', $Inv))
                 if (Test-Path -LiteralPath $p) { try { Copy-Item -LiteralPath $p -Destination $stage -ErrorAction Stop } catch { } }
             }
@@ -2051,9 +2095,11 @@ function Save-SelfTestResult {
     $script:SelfTest = $null
     $a = $st.Start; $b = $st.Stop
     $sec = ($b - $a).TotalSeconds
-    $sm = Import-Period 'samples' $a $b.AddSeconds(1) 'Time'
-    $se = Import-Period 'sensors' $a $b.AddSeconds(1) 'Time'
+    # from 75 s before the start: the last minute of idle is the baseline for "heat per watt"
+    $sm = Import-Period 'samples' $a.AddSeconds(-75) $b.AddSeconds(1) 'Time'
+    $se = Import-Period 'sensors' $a.AddSeconds(-75) $b.AddSeconds(1) 'Time'
     $firstA = $a.AddSeconds(5); $firstB = $a.AddSeconds(35); $lastA = if ($b.AddSeconds(-60) -gt $a.AddSeconds(5)) { $b.AddSeconds(-60) } else { $a.AddSeconds(5) }
+    $idleA = $a.AddSeconds(-70); $idleB = $a.AddSeconds(-5)
     $pick = { param($Col, $From, $To) $x = Get-ColStat $se $Col $From $To; if ($x.N) { $x } else { Get-ColStat $sm $Col $From $To } }
     $w30 = (& $pick 'PkgW' $firstA $firstB).Avg
     $wl = (& $pick 'PkgW' $lastA $b).Avg
@@ -2071,6 +2117,26 @@ function Save-SelfTestResult {
     $kpp = $null
     try { $kpp = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; Id = 37; StartTime = $a } -MaxEvents 200 -ErrorAction Stop).Count }
     catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $kpp = 0 } }
+    # maintenance: heat per watt = how many °C the CPU warms up for each watt of load above idle (the CPU sensor, or
+    # the ACPI zone where it is real and moved), and the spread between the hottest and coolest main core
+    $wIdle = (& $pick 'PkgW' $idleA $idleB).Avg
+    $cIdle = $null; $cLoad = $null; $cSrc = ''
+    $ci = Get-ColStat $se 'CpuC' $idleA $idleB
+    if ($cl.N -and $ci.N) { $cIdle = $ci.Avg; $cLoad = $cl.Avg; $cSrc = 'sensor' }
+    elseif (-not $State.zoneFlat) {
+        $zi = Get-ColStat $sm 'ZoneC' $idleA $idleB; $zl = Get-ColStat $sm 'ZoneC' $lastA $b
+        if ($zi.N -and $zl.N -and $zl.Avg - $zi.Avg -ge 5) { $cIdle = $zi.Avg; $cLoad = $zl.Avg; $cSrc = 'zone' }
+    }
+    $cpw = $null
+    if ($null -ne $cLoad -and $null -ne $wIdle -and $null -ne $wl -and $wl - $wIdle -ge 3 -and $cLoad -gt $cIdle) { $cpw = ($cLoad - $cIdle) / ($wl - $wIdle) }
+    $spread = $null; $spN = 0; $spSum = 0.0
+    foreach ($q in $se) {
+        $ts = [string]$q.Time
+        if ([string]::CompareOrdinal($ts, (Format-Time $lastA)) -lt 0 -or [string]::CompareOrdinal($ts, (Format-Time $b)) -gt 0) { continue }
+        $hi = Get-Num $q.CoreMaxC; $lo = Get-Num $q.CoreMinC
+        if ($null -ne $hi -and $null -ne $lo) { $spSum += $hi - $lo; $spN++ }
+    }
+    if ($spN) { $spread = $spSum / $spN }
     $ups = $null
     $pts = $st.Pts
     if ($pts.Count -ge 10) {
@@ -2079,9 +2145,12 @@ function Save-SelfTestResult {
         $dt = ($end[0] - $beg[0]).TotalSeconds
         if ($dt -ge 5) { $ups = ($end[1] - $beg[1]) / $dt }
     }
-    $cols = 'Time', 'Sec', 'Status', 'Mode', 'W30', 'WLast', 'MHz', 'CpuC', 'CpuCMax', 'FanRpm', 'ZoneC', 'UnitsSec', 'Threads', 'PerfPct', 'LimitPct', 'PassivePct', 'Kpp37'
-    $row = if ($st.Status -eq 'ok') { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $w30, $wl, $mhz, $cl.Avg, $call.Max, $fan, $zone, $ups, $NLogical, $perf, $limMin, $pasMin, $kpp) }
-        else { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $null, $null, $null, $null, $null, $null, $null, $null, $NLogical, $null, $null, $null, $null) }   # numbers of a cut-short test mean nothing
+    $cols = 'Time', 'Sec', 'Status', 'Mode', 'W30', 'WLast', 'MHz', 'CpuC', 'CpuCMax', 'FanRpm', 'ZoneC', 'UnitsSec', 'Threads', 'PerfPct', 'LimitPct', 'PassivePct', 'Kpp37',
+        'CIdle', 'CLoad', 'WIdle', 'CPerW', 'CSrc', 'SpreadC'
+    $row = if ($st.Status -eq 'ok') { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $w30, $wl, $mhz, $cl.Avg, $call.Max, $fan, $zone, $ups, $NLogical, $perf, $limMin, $pasMin, $kpp,
+            $cIdle, $cLoad, $wIdle, $(if ($null -ne $cpw) { [math]::Round($cpw, 2) }), $cSrc, $spread) }
+        else { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $null, $null, $null, $null, $null, $null, $null, $null, $NLogical, $null, $null, $null, $null,
+            $null, $null, $null, $null, '', $null) }   # numbers of a cut-short test mean nothing
     $line = (@($row | ForEach-Object { if ($_ -is [double]) { ([double]$_).ToString('0.#', $Inv) } else { ConvertTo-CsvField $_ } })) -join ','
     try {
         $head = $cols -join ','
