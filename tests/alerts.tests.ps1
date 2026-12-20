@@ -126,6 +126,28 @@ try {
     $RefSustainedW = $null
     $r = Get-SelfTestSection $From $To
     Check 'other laptops: no T14s reference' (($r.Lines -join ' ') -notmatch 'T14s' -and -not $r.Flags.Count) ($r.Lines -join ' | ')
+    Check 'results without throttling columns: no throttling verdict' (($r.Lines -join ' ') -notmatch 'тротлінг|базової') ($r.Lines -join ' | ')
+
+    # ---- throttling in the cooling test (columns added 2026-12-20: PerfPct, LimitPct, PassivePct, Kpp37)
+    $cols = 'Time,Sec,Status,Mode,W30,WLast,MHz,CpuC,CpuCMax,FanRpm,ZoneC,UnitsSec,Threads,PerfPct,LimitPct,PassivePct,Kpp37'
+    Write-SelfTests @('2026-12-17 14:05:00,180,ok,balanced,15,12,1785,78,80,4800,,1500,12,85,100,100,0')
+    $r = Get-SelfTestSection $From $To
+    Check 'below base clock while cool: throttling, not from heat' (($r.Flags -join ' ') -match 'тротлінг — під навантаженням частота 1,8 ГГц, нижче базової \(2,1 ГГц\), не від температури' -and $r.Tag -eq 'тротлінг' -and -not $r.Oks.Count) (($r.Flags -join ' | ') + ' / ' + $r.Tag)
+    Write-SelfTests @('2026-12-17 14:05:00,180,ok,balanced,15,12,1680,92,94,5200,,1500,12,80,100,100,0')
+    $r = Get-SelfTestSection $From $To
+    Check 'below base clock near the limit: throttling from heat' (($r.Flags -join ' ') -match 'нижче базової \(2,1 ГГц\), від перегріву') ($r.Flags -join ' | ')
+    Write-SelfTests @('2026-12-17 14:05:00,180,ok,balanced,15,12,1890,78,80,4800,,1500,12,90,100,100,3')
+    $r = Get-SelfTestSection $From $To
+    Check 'firmware limit events: said and counted' (($r.Flags -join ' ') -match 'прошивка обмежувала частоту, хоча процесор не перегрітий' -and ($r.Lines -join ' ') -match 'Kernel-Processor-Power 37\) під час тесту: 3\.') (($r.Flags -join ' | ') + ' / ' + ($r.Lines -join ' | '))
+    Write-SelfTests @('2026-12-17 14:05:00,180,ok,efficiency,10,8,1470,70,72,3500,,900,12,70,100,100,0')
+    $r = Get-SelfTestSection $From $To
+    Check 'efficiency mode, cool: explained, not flagged' (($r.Lines -join ' ') -match 'не обовʼязково проблема' -and -not $r.Flags.Count -and -not $r.Tag) (($r.Flags -join ' | ') + ' / ' + ($r.Lines -join ' | '))
+    Write-SelfTests @('2026-12-17 14:05:00,180,ok,balanced,15,12,2560,85,86,4900,,1500,12,122,100,100,0')
+    $r = Get-SelfTestSection $From $To
+    Check 'above base clock: no throttling, an ok line' (($r.Lines -join ' ') -match '122% від базової: тротлінгу немає' -and -not $r.Flags.Count -and $r.Oks.Count -eq 1) (($r.Flags -join ' | ') + ' / ' + ($r.Lines -join ' | '))
+    Write-SelfTests @('2026-12-17 14:05:00,180,ok,balanced,15,12,2400,80,82,4900,,1500,12,114,100,60,0')
+    $r = Get-SelfTestSection $From $To
+    Check 'ACPI passive limit said' (($r.Lines -join ' ') -match 'Термозона ACPI пригальмовувала процесор: до 60% швидкості') ($r.Lines -join ' | ')
 
     Remove-Item -LiteralPath $SelfTestPath
     $r = Get-SelfTestSection $From $To

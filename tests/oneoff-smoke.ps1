@@ -40,6 +40,7 @@ try {
         [string]::CompareOrdinal([string]$act[0].End, [string]$act[1].End) -le 0) { $fail += 'oneoff-active.csv: expected a planned and a real end' }
     $n1006 = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Partition/Diagnostic'; Id = 1006; StartTime = (Get-Date).AddDays(-60) } -MaxEvents 1 -ErrorAction SilentlyContinue).Count
     if ($n1006 -and -not (Test-Path -LiteralPath (Join-Path $sum[0].DirectoryName 'disks_history.csv'))) { $fail += 'no disks_history.csv' }
+    if ($sum.Count -and -not (Test-Path -LiteralPath (Join-Path $sum[0].DirectoryName 'README.md'))) { $fail += 'no README.md (what the files mean) in the one-off archive' }
     if ($fail.Count) { $fail | ForEach-Object { Write-Host ('FAIL ' + $_) }; exit 1 }
     'one-off smoke test passed'
 } finally {

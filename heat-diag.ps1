@@ -2212,6 +2212,9 @@ Write-Host ''
 
 # ------------------------------------------------------------------ 11. pack
 if ($Transcript) { try { Stop-Transcript | Out-Null } catch { } }
+# what the files and columns mean, for a person or an AI given the archive
+$DataReadme = Join-Path $PSScriptRoot 'lib\DATA-README.md'
+if (Test-Path -LiteralPath $DataReadme) { try { Copy-Item -LiteralPath $DataReadme -Destination (Join-Path $Run 'README.md') -Force -ErrorAction Stop } catch { } }
 $Zip = $Run + '.zip'
 try {
     Compress-Archive -Path (Join-Path $Run '*') -DestinationPath $Zip -Force -ErrorAction Stop

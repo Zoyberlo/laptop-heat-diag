@@ -59,6 +59,19 @@ foreach ($d in $BaseDir, $DataDir, $ReportDir, $Outbox, $SentDir) {
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
 
+# What every data file and column means, for a person or an AI given the data folder or a report archive: README.md
+# in data\ and in each archive. The text ships with the program (lib\DATA-README.md), so updates keep it current.
+$DataReadme = Join-Path $PSScriptRoot 'lib\DATA-README.md'
+function Copy-DataReadme([string]$Dest) {
+    if (-not (Test-Path -LiteralPath $DataReadme)) { return }
+    try {
+        $t = Join-Path $Dest 'README.md'
+        if ((Test-Path -LiteralPath $t) -and (Get-FileHash -LiteralPath $t).Hash -eq (Get-FileHash -LiteralPath $DataReadme).Hash) { return }
+        Copy-Item -LiteralPath $DataReadme -Destination $t -Force -ErrorAction Stop
+    } catch { }
+}
+Copy-DataReadme $DataDir
+
 function Write-Log([string]$Text) {
     try {
         if ((Test-Path -LiteralPath $LogPath) -and (Get-Item -LiteralPath $LogPath).Length -gt 1MB) {
@@ -234,9 +247,35 @@ $C = [ordered]@{
     ProcId    = '\Process(*)\ID Process'
 }
 $Pdh = New-Object HeatDiag.PdhSampler
+$CAll = [ordered]@{}; foreach ($k in $C.Keys) { $CAll[$k] = $C[$k] }
 $Missing = @()
 foreach ($k in @($C.Keys)) { if (-not $Pdh.Add($C[$k])) { $Missing += $k; $C.Remove($k) } }
-if ($Missing.Count) { Write-Log ('counters not available: ' + ($Missing -join ', ')) }
+if ($Missing.Count) { Write-Log ('counters not available: ' + ($Missing -join ', ') + ' (' + (@($Missing | ForEach-Object { $CAll[$_] }) -join '; ') + ')') }
+# When counters went missing or came back, for the report: it says which data it does not have instead of showing
+# zeros or dashes as if they were measured.
+$CounterLog = New-Object Collections.Generic.List[object]
+if ($Missing.Count) { $CounterLog.Add(@{ T = Get-Date; Back = $false; Keys = @($Missing) }) }
+# Counters missing at the start are tried again every 10 min: right after logon some are not ready yet, and a broken
+# counter registry ("lodctr /R" repairs it) comes back without restarting the monitor.
+function Add-MissingCounters {
+    $back = @(foreach ($k in @($script:Missing)) { if ($Pdh.Add($CAll[$k])) { $C[$k] = $CAll[$k]; $k } })
+    if ($back.Count) {
+        $script:Missing = @($script:Missing | Where-Object { $back -notcontains $_ })
+        $null = $Pdh.Collect()
+        $CounterLog.Add(@{ T = Get-Date; Back = $true; Keys = $back })
+        Write-Log ('counters back: ' + ($back -join ', '))
+    }
+}
+# What a missing core counter takes away from the report (the energy meter or high-precision zone temperature is
+# simply absent on many laptops and says nothing).
+function Get-MissingCoreText {
+    $g = New-Object Collections.Generic.List[string]
+    if (@($Missing | Where-Object { $_ -like 'Mem*' }).Count) { $g.Add('памʼять') }
+    if (@($Missing | Where-Object { $_ -like 'Disk*' }).Count) { $g.Add('диски') }
+    if (@($Missing | Where-Object { $_ -like 'Proc*' }).Count) { $g.Add('процеси') }
+    if (@($Missing | Where-Object { $_ -like 'CpuTime' -or $_ -like 'CpuPerf' }).Count) { $g.Add('процесор') }
+    $g -join ', '
+}
 # GPU engines are many counters: read them once a minute (the value is the average over that minute).
 $PdhGpu = New-Object HeatDiag.PdhSampler
 $GpuOk = $PdhGpu.Add('\GPU Engine(*)\Utilization Percentage')
@@ -623,9 +662,38 @@ function Get-SelfTestSection([datetime]$From, [datetime]$To) {
                 } else { $mean.Add(('Це близько до справного T14s Gen 1 AMD: той тримає близько {0} Вт у режимі «максимальна продуктивність» (Notebookcheck).' -f (F $RefSustainedW))) }
             } else { $mean.Add(('Орієнтир: справний T14s Gen 1 AMD тримає близько {0} Вт у режимі «максимальна продуктивність» (Notebookcheck). У режимі «{1}» прошивка дає менше, тож порівнювати варто з тестами в тому самому режимі.' -f (F $RefSustainedW), (& $mode $r.Mode))) }
         }
+
+        # Throttling (results from 2026-12-20 on carry these columns): the clock under full load against the base clock,
+        # firmware limit events, the "% Performance Limit" and the ACPI passive limit.
+        $thr = $false
+        $pp = Get-Num $r.PerfPct; $lp = Get-Num $r.LimitPct; $pa = Get-Num $r.PassivePct; $kp = Get-Num $r.Kpp37; $mhz = Get-Num $r.MHz
+        $saving = [string]$r.Mode -in 'efficiency', 'better-battery'
+        $hotT = ($null -ne $cm -and $cm -ge $HotC - 5) -or ($null -ne $pa -and $pa -lt 100)
+        $fw = ($null -ne $kp -and $kp -gt 0) -or ($null -ne $lp -and $lp -lt 100)
+        if ($null -ne $pp -and $pp -lt 100) {
+            $clk = if ($null -ne $mhz -and $pp -gt 0) { 'частота {0} ГГц, нижче базової ({1} ГГц)' -f (F ($mhz / 1000) '0.0'), (F ($mhz / $pp / 10) '0.0') } else { 'частота {0}% від базової' -f (F $pp) }
+            $why = if ($hotT) { 'від перегріву: процесор пригальмовує, щоб не перегрітися' }
+                elseif ($fw) { 'прошивка обмежувала частоту, хоча процесор не перегрітий (обмеження живлення чи налаштування прошивки)' }
+                else { 'не від температури: це обмеження потужності в цьому режимі живлення' }
+            if ($saving -and -not $hotT) {
+                $mean.Add(('Під повним навантаженням {0}. У режимі «{1}» Windows сама тримає частоту нижче, тож це не обовʼязково проблема; показовий тест — у режимі «збалансований» чи «максимальна продуктивність».' -f $clk, (& $mode $r.Mode)))
+            } else {
+                $mean.Add(('Тротлінг: під повним навантаженням {0}, {1}.' -f $clk, $why))
+                if ($fresh) { $res.Flags.Add(('Тест охолодження: тротлінг — під навантаженням {0}, {1}.' -f $clk, $why)) }
+                $thr = $true
+            }
+        } elseif ($null -ne $pp) {
+            $mean.Add(('Частота під повним навантаженням {0}% від базової: тротлінгу немає.' -f (F $pp)))
+        }
+        if ($null -ne $kp -and $kp -gt 0) {
+            $mean.Add(('Подій «частоту обмежує прошивка» (Kernel-Processor-Power 37) під час тесту: {0}.' -f (F $kp)))
+            if ($fresh -and -not $thr -and -not $saving) { $res.Flags.Add(('Тест охолодження: прошивка обмежувала частоту процесора (подій Kernel-Processor-Power 37: {0}).' -f (F $kp))); $thr = $true }
+        }
+        if ($null -ne $pa -and $pa -lt 100) { $mean.Add(('Термозона ACPI пригальмовувала процесор: до {0}% швидкості.' -f (F $pa))) }
+
         if ($mean.Count) { $res.Lines.Add('Що це означає: ' + ($mean -join ' ')) }
-        if ($fresh -and -not $bad) { $res.Oks.Add(('Тест охолодження {0}: {1}.' -f $rt.ToString('dd.MM HH:mm', $Inv), (& $one $r))) }
-        if ($fresh -and $bad) { $res.Tag = 'охолодження' }
+        if ($fresh -and -not $bad -and -not $thr) { $res.Oks.Add(('Тест охолодження {0}: {1}.' -f $rt.ToString('dd.MM HH:mm', $Inv), (& $one $r))) }
+        if ($fresh -and $bad) { $res.Tag = 'охолодження' } elseif ($fresh -and $thr) { $res.Tag = 'тротлінг' }
     } else { $res.Lines.Add('Завершених тестів ще немає.') }
     if ($lastTry.Status -ne 'ok') {
         $why = switch -Wildcard ([string]$lastTry.Status) { '*user' { 'хтось почав користуватися ноутбуком' } '*power' { 'ноутбук відʼєднали від мережі' } '*oneoff' { 'почалася разова перевірка' } '*stop' { 'монітор зупинили' } default { 'помилка' } }
@@ -1178,6 +1246,11 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         if ($s.ssdMax -ge 70) { $flags.Add(('SSD нагрівався до {0} °C: при 70+ °C він сам сповільнюється.' -f (F $s.ssdMax))); $tags.Add('SSD гарячий') }
         else { $oks.Add(('SSD до {0} °C.' -f (F $s.ssdMax))) }
     }
+    $miss = Get-MissingCoreText
+    if ($miss) {
+        $flags.Add(('Windows не віддає частину лічильників продуктивності, тож у звіті немає даних про: {0}. Програма тут ні до чого: пошкоджено реєстр лічильників Windows. Лікується так: PowerShell від імені адміністратора, команда «lodctr /R», потім перезавантаження. Монітор сам підхопить лічильники, щойно вони запрацюють.' -f $miss))
+        $tags.Add('неповні дані')
+    }
     if ($s.memLowN -ge (60 / $iv)) {
         $flags.Add(('Не вистачало памʼяті: вільно менше 500 МБ {0}, мінімум {1} МБ. Найбільше займали тоді: {2}.' -f (& $dur $s.memLowN), (F $s.memMin),
             ((@($memMinTop -split ' ' | Where-Object { $_ } | ForEach-Object { $kv = $_ -split ':'; '{0} {1}' -f $kv[0], (& $fmtMB (Get-Num $kv[1])) })) -join ', ')))
@@ -1237,7 +1310,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $stSec = Get-SelfTestSection $From $To
     foreach ($x in $stSec.Flags) { $flags.Add($x) }
     foreach ($x in $stSec.Oks) { $oks.Add($x) }
-    if ($stSec.Tag) { $tags.Add($stSec.Tag) }
+    if ($stSec.Tag -and -not @($tags | Where-Object { $_ -like ($stSec.Tag + '*') }).Count) { $tags.Add($stSec.Tag) }
 
     # ---- SSD writes, wear and free space
     $dsk = Get-DiskSection $From $To $rows $crashes.Count
@@ -1260,9 +1333,12 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $L.Add('ГАРАЗД'); foreach ($x in $oks) { $L.Add('[ok] ' + $x) }
     $L.Add('')
     $L.Add('ЗАГАЛОМ')
-    $L.Add(('Процесор: у середньому {0}%, потужність до {1} Вт (у середньому {2} Вт).' -f (F ($s.cpuSum / [math]::Max(1, $s.cpuN))), (F $s.pkgMax '0.#'), (F ($s.pkgSum / [math]::Max(1, $s.pkgN)) '0.#')))
-    $L.Add(('Памʼять: мінімум вільної {0} ГБ, зайнято до {1}% від доступного обсягу (з файлом підкачки).' -f (F ($s.memMin / 1024) '0.0'), (F $s.commitMax)))
-    $L.Add(('Диск: максимальна затримка {0} мс; зайнятий на 95%+ {1}.' -f (F $s.diskLatMax), (& $dur $s.diskBusyN)))
+    if ($s.cpuN) { $L.Add(('Процесор: у середньому {0}%{1}.' -f (F ($s.cpuSum / $s.cpuN)), $(if ($s.pkgN) { ', потужність до {0} Вт (у середньому {1} Вт)' -f (F $s.pkgMax '0.#'), (F ($s.pkgSum / $s.pkgN) '0.#') } else { '; потужності Windows не показує' }))) }
+    else { $L.Add('Процесор: немає даних (Windows не віддала лічильники процесора).') }
+    if ($null -ne $s.memMin) { $L.Add(('Памʼять: мінімум вільної {0} ГБ, зайнято до {1}% від доступного обсягу (з файлом підкачки).' -f (F ($s.memMin / 1024) '0.0'), (F $s.commitMax))) }
+    else { $L.Add('Памʼять: немає даних (Windows не віддала лічильники памʼяті).') }
+    if ($null -ne $s.diskLatMax) { $L.Add(('Диск: максимальна затримка {0} мс; зайнятий на 95%+ {1}.' -f (F $s.diskLatMax), (& $dur $s.diskBusyN))) }
+    else { $L.Add('Диск: немає даних (Windows не віддала лічильники дисків).') }
     if ($s.gpuIN -or $s.gpuDN) {
         $vp = @()
         if ($s.gpuIN) { $vp += 'вбудоване в середньому {0}%, до {1}%' -f (F ($s.gpuISum / $s.gpuIN)), (F $s.gpuIMax) }
@@ -1349,6 +1425,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $L.Add('')
     $L.Add('ХТО НАВАНТАЖУВАВ ПРОЦЕСОР (% усього процесора в середньому за час роботи)')
     foreach ($x in @($pAll.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10)) { $L.Add(('  {0,-28} {1,6}{2}' -f $x.Key, (F ($x.Value / $rows.Count) '0.0#'), (& $detText $pDet $x.Key $rows.Count))) }
+    if (-not $pAll.Count) { $L.Add('  немає даних: Windows не віддала лічильники процесів') }
     $wrTop = @($wrAll.GetEnumerator() | Where-Object { $_.Value -ge 1 } | Sort-Object Value -Descending | Select-Object -First 8)
     if ($wrTop.Count) {
         $L.Add('')
@@ -1423,7 +1500,10 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         }
     }
     $L.Add('')
-    $L.Add(('Монітор: інтервал {0} с, звіт {1}. Сирі дані в архіві: samples (показники), procs (процеси), episodes (зависання, сон), disk (стан SSD щогодини){2}.' -f $Interval, $(switch ($Reason) { 'manual' { 'на запит' } 'test' { 'тестовий' } default { 'щоденний' } }), ($(if ($sens.Count) { ', sensors (датчики LibreHardwareMonitor) і sensors-inventory (усі датчики, які він бачить)' } else { '' }) + $(if ($oneoff.Count) { ', oneoff (етапи разової перевірки)' } else { '' }))))
+    # counters Windows did not give: their data is not in this report (no zeros put in its place)
+    if ($Missing.Count) { $L.Add(('Недоступні лічильники Windows, їхніх даних у звіті немає: {0}.' -f (@($Missing | ForEach-Object { $CAll[$_] }) -join ', '))) }
+    foreach ($ev in @($CounterLog | Where-Object { $_.Back -and $_.T -ge $From -and $_.T -lt $To })) { $L.Add(('Лічильники знову працюють з {0}: {1}.' -f $ev.T.ToString('dd.MM HH:mm', $Inv), (@($ev.Keys | ForEach-Object { $CAll[$_] }) -join ', '))) }
+    $L.Add(('Монітор: інтервал {0} с, звіт {1}. Сирі дані в архіві: samples (показники), procs (процеси), episodes (зависання, сон), disk (стан SSD щогодини){2}.' -f $Interval, $(switch ($Reason) { 'manual' { 'на запит' } 'test' { 'тестовий' } default { 'щоденний' } }), ($(if ($sens.Count) { ', sensors (датчики LibreHardwareMonitor) і sensors-inventory (усі датчики, які він бачить)' } else { '' }) + $(if ($oneoff.Count) { ', oneoff (етапи разової перевірки)' } else { '' }) + $(if (Test-Path -LiteralPath $DataReadme) { '; що означає кожен файл і стовпець, пояснює README.md' } else { '' }))))
 
     $tagText = if ($tags.Count) { $tags -join ', ' } else { 'без помітних проблем' }
     $subject = 'Ноутбук {0}: {1} – {2}' -f $env:COMPUTERNAME, $To.ToString('dd.MM', $Inv), $tagText
@@ -1444,6 +1524,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $sensInvFile = Join-Path $DataDir 'sensors-inventory.txt'   # not $inv: names are case-insensitive and $Inv is the culture
         if (Test-Path -LiteralPath $sensInvFile) { Copy-Item -LiteralPath $sensInvFile -Destination $stage }
         if (Test-Path -LiteralPath $SelfTestPath) { Copy-Item -LiteralPath $SelfTestPath -Destination $stage }
+        Copy-DataReadme $stage
         $cfgCopy = Read-MonitorConfig $ConfigPath
         [IO.File]::WriteAllText((Join-Path $stage 'monitor-info.txt'), (@(
             ('computer: {0} ({1})' -f $env:COMPUTERNAME, $ModelText), ('period: {0} .. {1}' -f (Format-Time $From), (Format-Time $To)),
@@ -1651,6 +1732,7 @@ function Send-Alert([string]$Kind, [string]$What, [string[]]$Lines, [datetime]$A
                 if (Test-Path -LiteralPath $p) { try { Copy-Item -LiteralPath $p -Destination $stage -ErrorAction Stop } catch { } }
             }
         }
+        Copy-DataReadme $stage
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = Join-Path $Outbox ($name + '.zip')
         [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
@@ -1950,7 +2032,7 @@ function Stop-SelfTest([string]$Status) {
 
 function Get-ColStat($Rows, [string]$Col, [datetime]$From, [datetime]$To) {
     $a = Format-Time $From; $b = Format-Time $To
-    $sum = 0.0; $n = 0; $max = $null
+    $sum = 0.0; $n = 0; $max = $null; $min = $null
     foreach ($r in $Rows) {
         $ts = [string]$r.Time
         if ([string]::CompareOrdinal($ts, $a) -lt 0 -or [string]::CompareOrdinal($ts, $b) -gt 0) { continue }
@@ -1958,8 +2040,9 @@ function Get-ColStat($Rows, [string]$Col, [datetime]$From, [datetime]$To) {
         if ($null -eq $v) { continue }
         $sum += $v; $n++
         if ($null -eq $max -or $v -gt $max) { $max = $v }
+        if ($null -eq $min -or $v -lt $min) { $min = $v }
     }
-    @{ Avg = $(if ($n) { $sum / $n } else { $null }); Max = $max; N = $n }
+    @{ Avg = $(if ($n) { $sum / $n } else { $null }); Max = $max; Min = $min; N = $n }
 }
 
 # 20 s after the stop, when the sensor logger has written the last seconds: the numbers of the test into selftest.csv.
@@ -1980,6 +2063,14 @@ function Save-SelfTestResult {
     $call = Get-ColStat $se 'CpuC' $a $b.AddSeconds(1)
     $fan = (Get-ColStat $se 'FanRpm' $lastA $b).Avg
     $zone = (Get-ColStat $sm 'ZoneC' $lastA $b).Max
+    # throttling: the clock as % of the base clock in the last minute, the lowest "% Performance Limit" and ACPI
+    # passive limit during the load, and firmware limit events (Kernel-Processor-Power 37) from the start until now
+    $perf = (Get-ColStat $sm 'PerfPct' $lastA $b).Avg
+    $limMin = (Get-ColStat $sm 'LimitPct' $firstA $b).Min
+    $pasMin = (Get-ColStat $sm 'PassivePct' $firstA $b).Min
+    $kpp = $null
+    try { $kpp = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; Id = 37; StartTime = $a } -MaxEvents 200 -ErrorAction Stop).Count }
+    catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $kpp = 0 } }
     $ups = $null
     $pts = $st.Pts
     if ($pts.Count -ge 10) {
@@ -1988,12 +2079,18 @@ function Save-SelfTestResult {
         $dt = ($end[0] - $beg[0]).TotalSeconds
         if ($dt -ge 5) { $ups = ($end[1] - $beg[1]) / $dt }
     }
-    $cols = 'Time', 'Sec', 'Status', 'Mode', 'W30', 'WLast', 'MHz', 'CpuC', 'CpuCMax', 'FanRpm', 'ZoneC', 'UnitsSec', 'Threads'
-    $row = if ($st.Status -eq 'ok') { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $w30, $wl, $mhz, $cl.Avg, $call.Max, $fan, $zone, $ups, $NLogical) }
-        else { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $null, $null, $null, $null, $null, $null, $null, $null, $NLogical) }   # numbers of a cut-short test mean nothing
+    $cols = 'Time', 'Sec', 'Status', 'Mode', 'W30', 'WLast', 'MHz', 'CpuC', 'CpuCMax', 'FanRpm', 'ZoneC', 'UnitsSec', 'Threads', 'PerfPct', 'LimitPct', 'PassivePct', 'Kpp37'
+    $row = if ($st.Status -eq 'ok') { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $w30, $wl, $mhz, $cl.Avg, $call.Max, $fan, $zone, $ups, $NLogical, $perf, $limMin, $pasMin, $kpp) }
+        else { @((Format-Time $a), [math]::Round($sec), $st.Status, $st.Mode, $null, $null, $null, $null, $null, $null, $null, $null, $NLogical, $null, $null, $null, $null) }   # numbers of a cut-short test mean nothing
     $line = (@($row | ForEach-Object { if ($_ -is [double]) { ([double]$_).ToString('0.#', $Inv) } else { ConvertTo-CsvField $_ } })) -join ','
     try {
-        if (-not (Test-Path -LiteralPath $SelfTestPath)) { [IO.File]::WriteAllText($SelfTestPath, ($cols -join ',') + "`r`n", $Utf8Bom) }
+        $head = $cols -join ','
+        if (-not (Test-Path -LiteralPath $SelfTestPath)) { [IO.File]::WriteAllText($SelfTestPath, $head + "`r`n", $Utf8Bom) }
+        else {
+            # written by an older version with fewer columns (new ones are only appended): give it the new header
+            $lines = [IO.File]::ReadAllLines($SelfTestPath, $Utf8Bom)
+            if ($lines.Count -and $lines[0] -ne $head -and $head.StartsWith($lines[0] + ',')) { $lines[0] = $head; [IO.File]::WriteAllLines($SelfTestPath, $lines, $Utf8Bom) }
+        }
         [IO.File]::AppendAllText($SelfTestPath, $line + "`r`n", $Utf8Bom)
     } catch { Write-Log ('cooling test: cannot write the result: ' + $_.Exception.Message) }
     if ($st.Status -eq 'ok') { $State.lastSelfTest = Format-Time $a }
@@ -2036,6 +2133,7 @@ $UpdTask = if ([IO.Path]::GetFullPath($BaseDir).TrimEnd('\') -eq (Join-Path $env
 $UpdConfirmed = $false
 $UpdRestart = $false
 $Next = $sw.Elapsed.TotalSeconds
+$LastCtrRetry = 0.0
 $Today = (Get-Date).Date
 try {
     while ($true) {
@@ -2049,6 +2147,7 @@ try {
         }
         $LastLoop = $now
         try {
+            if ($Missing.Count -and $el - $LastCtrRetry -ge 600) { $LastCtrRetry = $el; Add-MissingCounters }
             if ($el - $Slow.At -ge 60) {
                 $Slow.Ssd = Get-SsdTemp
                 $Slow.Gpu = Get-GpuInfo
