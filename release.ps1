@@ -160,6 +160,9 @@ if (-not $Notes) {
     $Notes = ((Invoke-Git log --pretty=format:'- %s' $range) -join "`n")
     if (-not $Notes) { $Notes = 'Maintenance release.' }
 }
+# the release page starts with what to download and how to run it (Ukrainian, .github\release-header.md)
+$headerPath = Join-Path $Root '.github\release-header.md'
+if (Test-Path -LiteralPath $headerPath) { $Notes = ([IO.File]::ReadAllText($headerPath)).Replace('{VER}', $Ver) + $Notes }
 Invoke-Git tag -a ('v' + $Ver) -m ('Release ' + $Ver) $head | Out-Null
 Invoke-Git push origin ('v' + $Ver) --quiet | Out-Null
 $notesFile = Join-Path $work 'notes.md'
