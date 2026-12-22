@@ -537,6 +537,191 @@ function Get-SystemSpace {
 # Little room left: under 10 GB, or under 10% of the drive (but not when that is still 50 GB or more, on a big disk).
 function Test-LowSpace([double]$FreeGB, [double]$SizeGB) { $FreeGB -lt 10 -or ($SizeGB -gt 0 -and $FreeGB / $SizeGB -lt 0.1 -and $FreeGB -lt 50) }
 
+# ------------------------------------------------------------------ shared: hardware errors, battery, devices
+# WHEA-Logger events ("A fatal / corrected hardware error has occurred") in plain words. The event ids, their field
+# names and the value tables come from the provider's own manifest in Windows 11. Fatal: the machine could not recover
+# (it froze or restarted, and Windows wrote the event at the next start). Fixed: the hardware corrected it itself.
+# Id 3 is informational and is no error.
+$WheaFatalIds = 1, 16, 18, 20, 22, 24, 26, 29, 40, 42, 44, 46, 48
+$WheaFixedIds = 2, 17, 19, 21, 23, 25, 27, 28, 41, 43, 45, 47, 49
+$WheaCpuTypes = @{   # ErrorType of 18 and 19; 11 is the memory controller, see below
+    2 = 'памʼять мікрокоду'; 5 = 'внутрішній таймер: ядро не відповіло вчасно'; 6 = 'внутрішня помилка'; 7 = 'кеш'
+    8 = 'TLB, таблиця адрес памʼяті'; 9 = 'кеш'; 10 = 'внутрішня шина'; 12 = 'внутрішня помилка парності'
+}
+$PciEnumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI'
+$PciNames = @{}
+
+# "0x8086" or "32902" -> number; $null when there is none
+function ConvertTo-EventNumber($V) {
+    $s = ([string]$V).Trim()
+    $n = 0L
+    if ($s -match '^0x([0-9a-fA-F]{1,16})$') {
+        if ([long]::TryParse($Matches[1], [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }
+    } elseif ([long]::TryParse($s, [ref]$n)) { return $n }
+    $null
+}
+
+# The name Windows gives a PCI device, found by its vendor and device numbers.
+function Get-PciDeviceName([string]$Id) {
+    if ($Id -notmatch 'VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})') { return '' }
+    $ven = $Matches[1].ToUpper(); $dev = $Matches[2].ToUpper()
+    if ($ven -in '0000', 'FFFF') { return '' }
+    $short = 'VEN_{0}&DEV_{1}' -f $ven, $dev
+    if ($PciNames.ContainsKey($short)) { return $PciNames[$short] }
+    $name = ''
+    foreach ($k in @(Get-ChildItem -Path $PciEnumRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like ($short + '*') })) {
+        foreach ($i in @(Get-ChildItem -LiteralPath $k.PSPath -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty -LiteralPath $i.PSPath -ErrorAction SilentlyContinue
+            foreach ($v in [string]$p.FriendlyName, [string]$p.DeviceDesc) { if (-not $name -and $v) { $name = ($v -replace '^@.*;', '').Trim() } }
+            if ($name) { break }
+        }
+        if ($name) { break }
+    }
+    $PciNames[$short] = if ($name) { $name } else { $short }
+    $PciNames[$short]
+}
+
+# One event -> Fatal, Kind (cpu, memory, pcie, other), What (text), Core (APIC id or $null), Key (the same trouble
+# again has the same key). $null for an informational event.
+function Get-WheaInfo($Event) {
+    $id = [int]$Event.Id
+    $fatal = $null
+    if ($id -in $WheaFatalIds) { $fatal = $true }
+    elseif ($id -in $WheaFixedIds) { $fatal = $false }
+    elseif ($id -ne 3 -and $Event.Level -in 1, 2) { $fatal = $true }
+    elseif ($id -ne 3 -and $Event.Level -eq 3) { $fatal = $false }
+    if ($null -eq $fatal) { return $null }
+    $f = Get-EventFields $Event
+    $kind = 'other'; $what = 'Windows не вказала, який саме вузол'; $core = $null
+    $type = ConvertTo-EventNumber $f['ErrorType']
+    if ($id -in 18, 19) {
+        if ($type -eq 11) { $kind = 'memory'; $what = 'памʼять (про збій повідомив її контролер у процесорі)' }
+        else { $kind = 'cpu'; $t = if ($null -ne $type) { $WheaCpuTypes[[int]$type] } else { '' }; $what = 'процесор' + $(if ($t) { ' (' + $t + ')' } else { '' }) }
+        $core = ConvertTo-EventNumber $f['ApicId']
+        if ($null -ne $core -and ($core -lt 0 -or $core -ge 4294967295)) { $core = $null }
+    } elseif ($id -in 20, 21) {   # AMD Northbridge: 0 and 8 are ECC memory errors
+        if ($type -in 0, 8) { $kind = 'memory'; $what = 'памʼять (про збій повідомив її контролер у процесорі)' } else { $kind = 'cpu'; $what = 'процесор (північний міст)' }
+    } elseif ($id -in 28, 29) { $kind = 'cpu'; $what = 'процесор' }
+    elseif ($id -in 22, 23, 46, 47, 48, 49) { $kind = 'memory'; $what = 'памʼять' }
+    elseif ($id -in 16, 17, 24, 25, 26, 27, 40, 41, 42, 43, 44, 45) {
+        $kind = 'pcie'
+        # the device behind the port when Windows names it, otherwise the port itself
+        $dev = Get-PciDeviceName ([string]$f['SecondaryDeviceName'])
+        if (-not $dev) { $dev = Get-PciDeviceName ([string]$f['PrimaryDeviceName']) }
+        if (-not $dev) {
+            $v = ConvertTo-EventNumber $(if ($f.ContainsKey('VendorID')) { $f['VendorID'] } else { $f['VendorId'] })
+            $d = ConvertTo-EventNumber $(if ($f.ContainsKey('DeviceID')) { $f['DeviceID'] } else { $f['DeviceId'] })
+            if ($null -ne $v -and $null -ne $d) { $dev = Get-PciDeviceName ('VEN_{0:X4}&DEV_{1:X4}' -f $v, $d) }
+        }
+        $what = 'шина PCIe' + $(if ($dev) { ', ' + $dev } else { '' })
+    }
+    [pscustomobject]@{ Fatal = $fatal; Kind = $kind; What = $what; Core = $core; Key = ('{0}|{1}|{2}' -f $kind, $(if ($fatal) { 'fatal' } else { 'fixed' }), $what) }
+}
+
+# Events of the same trouble together, the most serious first. Recent: its last three events.
+function Get-WheaGroups($Events) {
+    $g = [ordered]@{}
+    foreach ($e in @($Events | Where-Object { $_ } | Sort-Object TimeCreated)) {
+        $i = Get-WheaInfo $e
+        if (-not $i) { continue }
+        if (-not $g.Contains($i.Key)) {
+            $g[$i.Key] = [pscustomobject]@{ Key = $i.Key; Fatal = $i.Fatal; Kind = $i.Kind; What = $i.What; Count = 0; First = $e.TimeCreated; Last = $null; Cores = @(); Recent = @() }
+        }
+        $x = $g[$i.Key]
+        $x.Count++; $x.Last = $e.TimeCreated
+        if ($null -ne $i.Core -and $i.Core -notin $x.Cores) { $x.Cores += $i.Core }
+        $x.Recent = @(@($x.Recent) + $e | Select-Object -Last 3)
+    }
+    @($g.Values | Sort-Object @{ Expression = { -not $_.Fatal } }, @{ Expression = { @('cpu', 'memory', 'other', 'pcie').IndexOf($_.Kind) } }, @{ Expression = { -$_.Count } })
+}
+
+function Format-WheaGroup($G) {
+    $cores = @($G.Cores | Sort-Object)
+    '{0}: {1}{2}; разів: {3}, востаннє {4}' -f $(if ($G.Fatal) { 'критична помилка' } else { 'помилка, яку залізо виправило саме' }), $G.What,
+        $(if ($cores.Count -eq 1) { ', ядро APIC ' + $cores[0] } elseif ($cores.Count -gt 1 -and $cores.Count -le 6) { ', ядра APIC ' + ($cores -join ', ') } elseif ($cores.Count) { ', різні ядра' } else { '' }),
+        $G.Count, ([datetime]$G.Last).ToString('dd.MM о HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+# PCIe links correct single errors all the time without harm; anything else is worth attention from the first one.
+$WheaPcieMany = 100
+function Test-WheaSerious($G) { $G.Fatal -or $G.Kind -ne 'pcie' -or $G.Count -ge $WheaPcieMany }
+
+function Get-WheaAdvice([string]$Kind, [bool]$Fatal) {
+    if ($Kind -eq 'cpu') {
+        $(if ($Fatal) { 'Процесор знайшов помилку, яку не зміг виправити: після такого ноутбук зависає або перезавантажується.' } else { 'Процесор сам виправив помилку, дані цілі, але справний робить це вкрай рідко.' }) +
+            ' Причини: перегрів, нестабільне живлення, розгін чи знижена напруга, застарілий BIOS або сам процесор. Що робити: прибрати розгін і зниження напруги, якщо їх налаштовували, оновити BIOS із сайту виробника, почистити охолодження. Якщо повторюється, ноутбук має подивитися майстер.'
+    } elseif ($Kind -eq 'memory') {
+        $(if ($Fatal) { 'Памʼять віддала зіпсовані дані: після такого ноутбук зависає, показує синій екран або псує файли.' } else { 'Памʼять помилилася, але цього разу помилку виправлено.' }) +
+            ' Що робити: скопіювати важливі файли і перевірити памʼять програмою MemTest86+ з флешки, краще за ніч. Якщо вона знайде помилки, знімну планку міняють, а розпаяну на платі може замінити лише майстер.'
+    } elseif ($Kind -eq 'pcie') {
+        if ($Fatal) { 'Обірвався звʼязок із пристроєм на платі: це буває SSD, Wi-Fi або відеокарта. Що робити: оновити BIOS і драйвер цього пристрою, перевірити, чи щільно він сидить у розʼємі. Якщо це SSD, спершу скопіювати важливі файли.' }
+        else { 'Шина виправляє такі помилки сама, дані цілі, поодинокі нешкідливі. Коли їх сотні, варто оновити BIOS і драйвер цього пристрою, а потім перевірити, чи щільно він сидить у розʼємі.' }
+    } else { 'Залізо повідомило про помилку без подробиць. Що робити: оновити BIOS із сайту виробника і подивитися, чи повториться. Якщо поряд є зависання чи раптові вимкнення, ноутбук має подивитися майстер.' }
+}
+
+# Battery wear as Windows knows it (powercfg /batteryreport, no admin rights): one object per battery.
+function ConvertFrom-BatteryXml([xml]$X) {
+    foreach ($b in @($X.BatteryReport.Batteries.Battery | Where-Object { $_ })) {
+        $d = ConvertTo-EventNumber $b.DesignCapacity; $f = ConvertTo-EventNumber $b.FullChargeCapacity; $c = ConvertTo-EventNumber $b.CycleCount
+        if (-not $d -or -not $f -or $d -lt 1000) { continue }   # some batteries report nothing useful
+        [pscustomobject]@{ Name = (([string]$b.Manufacturer).Trim() + ' ' + ([string]$b.Id).Trim()).Trim(); DesignWh = [math]::Round($d / 1000, 1); FullWh = [math]::Round($f / 1000, 1)
+            HealthPct = [math]::Round($f / $d * 100, 1); Cycles = $(if ($c) { $c } else { $null }) }   # 0 cycles: the battery does not count them
+    }
+}
+function Get-BatteryHealth {
+    $file = Join-Path ([IO.Path]::GetTempPath()) ('hd-battery-' + [guid]::NewGuid().ToString('N') + '.xml')
+    try {
+        $null = & (Join-Path $env:SystemRoot 'System32\powercfg.exe') /batteryreport /xml /output $file 2>$null
+        if (Test-Path -LiteralPath $file) { ConvertFrom-BatteryXml ([xml][IO.File]::ReadAllText($file)) }
+    } catch { } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+$BatteryWorn = 60   # % of the factory capacity
+
+# Problem codes of Device Manager. Not trouble: 21 and 46 (being removed), 22 (switched off by the user), 45 (not
+# connected), 47 (ready to be unplugged).
+$DeviceCodeIgnore = 21, 22, 45, 46, 47
+$DeviceCodeText = @{
+    3 = 'драйвер пошкоджено'; 10 = 'не запускається'; 12 = 'не вистачає ресурсів'; 14 = 'потрібне перезавантаження Windows'; 18 = 'драйвер треба перевстановити'
+    19 = 'пошкоджено налаштування пристрою'; 24 = 'не відповідає, або драйвер неповний'; 28 = 'драйвер не встановлено'; 31 = 'драйвер не завантажився'
+    32 = 'драйвер вимкнено'; 37 = 'драйвер не запустився'; 38 = 'стара копія драйвера ще працює, потрібне перезавантаження'; 39 = 'драйвер пошкоджено або його немає'
+    40 = 'пошкоджено налаштування драйвера'; 41 = 'драйвер є, але пристрою він не знайшов'; 43 = 'сам повідомив про збій'; 48 = 'Windows заблокувала драйвер'; 52 = 'підпис драйвера не підтверджено'
+}
+$DeviceCodeHardware = 10, 24, 41, 43   # may be the device itself, not only its driver
+
+# Present devices that do not work. HardwareId goes without its last part (a serial number for USB devices).
+# $null: Windows gave no device list at all. Returned as one list (assign it first, then use it).
+function Get-DeviceProblems {
+    if (-not ('HeatDiag.Devices' -as [type])) { return $null }
+    $all = @([HeatDiag.Devices]::Problems())
+    if (-not [HeatDiag.Devices]::Scanned) { return $null }
+    $out = New-Object Collections.Generic.List[object]
+    foreach ($d in @($all | Where-Object { $_.Code -notin $DeviceCodeIgnore })) {
+        $hw = $d.Id -replace '\\[^\\]*$', ''
+        $out.Add([pscustomobject]@{ Name = $(if ($d.Name) { $d.Name } else { $hw }); Class = $d.Class; Code = $d.Code; Problem = (Get-DeviceCodeText $d.Code); HardwareId = $hw })
+    }
+    , $out
+}
+function Get-DeviceCodeText([int]$Code) { if ($DeviceCodeText[$Code]) { $DeviceCodeText[$Code] } else { 'помилка драйвера чи пристрою' } }
+function Get-DeviceAdvice([int]$Code) {
+    if ($Code -in 14, 38) { 'Перезавантажте Windows.' }
+    elseif ($Code -in $DeviceCodeHardware) { 'Спершу перевстановіть його драйвер із сайту виробника ноутбука. Якщо не допоможе, несправний може бути сам пристрій.' }
+    else { 'Установіть його драйвер із сайту виробника ноутбука.' }
+}
+
+# An address of this PC or of the home network (phone, printer, NAS, VPN peer): a mining pool is on the internet, so
+# such a connection on a "mining" port is something else (adb to a phone uses 5555, a local web server 8888).
+function Test-LocalAddress([string]$Address) {
+    $ip = $null
+    if (-not [Net.IPAddress]::TryParse(($Address -replace '%.*$', ''), [ref]$ip)) { return $false }
+    if ([Net.IPAddress]::IsLoopback($ip)) { return $true }
+    $b = $ip.GetAddressBytes()
+    if ($b.Length -eq 16) {
+        if ($ip.IsIPv4MappedToIPv6) { $b = $b[12..15] } else { return $ip.IsIPv6LinkLocal -or ($b[0] -band 0xFE) -eq 0xFC }
+    }
+    $b[0] -in 10, 127 -or ($b[0] -eq 192 -and $b[1] -eq 168) -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or
+        ($b[0] -eq 169 -and $b[1] -eq 254) -or ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127)
+}
+
 # Maintenance advice (dust, thermal paste, fan) from full-load tests: the monitor's weekly cooling test or the one-off
 # check's stress test. $Tests: oldest first, hashtables with
 #   Time [datetime], Mode (Windows power mode), C (CPU °C at the end of the load), CIdle (°C just before it),

@@ -132,14 +132,15 @@ $State = [ordered]@{
     lastSendOk = $null; lastSendAt = ''; lastSendError = ''; outbox = 0; meCpuPct = $null; meMemMB = $null; running = $true
     appVersion = $AppVersion; lastUpdateCheck = ''; lastUpdateError = ''
     alertLast = @{}; alertDay = ''; alertDayN = 0; lastCrashCheck = ''; lastSelfTest = ''; selfTestTry = ''; zoneFlat = $false
-    ssd = @{}; lastDiskLog = ''; spaceLow = ''
+    ssd = @{}; lastDiskLog = ''; spaceLow = ''; lastWheaCheck = ''; whea = @{}; lastBattery = ''
 }
 $PrevLastSample = $null
 if (Test-Path -LiteralPath $StatePath) {
     try {
         $old = [IO.File]::ReadAllText($StatePath) | ConvertFrom-Json
-        foreach ($k in 'lastReport', 'lastReportFile', 'lastReportSubject', 'lastSendOk', 'lastSendAt', 'lastSendError', 'alertDay', 'alertDayN', 'lastCrashCheck', 'lastSelfTest', 'selfTestTry', 'zoneFlat', 'lastDiskLog', 'spaceLow') { if ($null -ne $old.$k) { $State[$k] = $old.$k } }
+        foreach ($k in 'lastReport', 'lastReportFile', 'lastReportSubject', 'lastSendOk', 'lastSendAt', 'lastSendError', 'alertDay', 'alertDayN', 'lastCrashCheck', 'lastSelfTest', 'selfTestTry', 'zoneFlat', 'lastDiskLog', 'spaceLow', 'lastWheaCheck', 'lastBattery') { if ($null -ne $old.$k) { $State[$k] = $old.$k } }
         if ($old.alertLast) { foreach ($p in $old.alertLast.PSObject.Properties) { $State.alertLast[$p.Name] = [string]$p.Value } }
+        if ($old.whea) { foreach ($p in $old.whea.PSObject.Properties) { $State.whea[$p.Name] = [string]$p.Value } }   # hardware error -> its last letter
         # per SSD (by serial): the values the last urgent letter was about, so a letter goes once per change
         if ($old.ssd) { foreach ($p in $old.ssd.PSObject.Properties) { $v = $p.Value; $State.ssd[$p.Name] = @{ Media = $v.Media; Wear = $v.Wear; Warn = $v.Warn } } }
         $PrevLastSample = ConvertTo-Time ([string]$old.lastSample)
@@ -172,6 +173,9 @@ $SampleCols = 'Time', 'CpuPct', 'FreqMHz', 'PerfPct', 'LimitPct', 'DpcPct', 'Int
     'GpuIntPct', 'GpuDisPct', 'GpuDisC', 'GpuTop', 'DiskWrMBs', 'SysFreeGB', 'SysSizeGB'
 $ProcCols = 'Time', 'Name', 'Cpu', 'IoMBs', 'Idle', 'Detail', 'WrMBs'
 $EpisodeCols = 'Start', 'Seconds', 'Kind', 'Process'
+$DeviceCols = 'Time', 'Name', 'Class', 'Code', 'Problem', 'HardwareId'
+$BatteryCols = 'Time', 'Battery', 'DesignWh', 'FullWh', 'HealthPct', 'Cycles'
+$BatteryPath = Join-Path $DataDir 'battery.csv'   # one row a day, one file for all days: the trend takes months
 
 function ConvertTo-CsvField($V) {
     if ($null -eq $V) { return '' }
@@ -519,7 +523,7 @@ function Get-Sample {
 }
 
 function Test-PoolConnections {
-    $conns = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $MinerPorts -contains [int]$_.RemotePort })
+    $conns = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $MinerPorts -contains [int]$_.RemotePort -and -not (Test-LocalAddress $_.RemoteAddress) })
     foreach ($c in $conns) {
         $k = '{0}|{1}|{2}' -f $c.OwningProcess, $c.RemoteAddress, $c.RemotePort
         if ($SeenPool.ContainsKey($k)) { continue }
@@ -858,6 +862,60 @@ function Get-DiskSection([datetime]$From, [datetime]$To, $Rows, [int]$Crashes) {
     $res
 }
 
+# Battery wear (battery.csv, once a day): how much of the factory capacity is left and how fast it goes down.
+function Get-BatterySection([datetime]$From, [datetime]$To) {
+    $res = @{ Lines = New-Object Collections.Generic.List[string]; Flags = New-Object Collections.Generic.List[string]; Oks = New-Object Collections.Generic.List[string]; Tag = '' }
+    if (-not (Test-Path -LiteralPath $BatteryPath)) { return $res }
+    $toS = Format-Time $To; $fromS = Format-Time $From
+    $old = Format-Time $To.AddDays(-4)
+    foreach ($g in @(Import-Csv -LiteralPath $BatteryPath -Encoding UTF8 | Where-Object { $null -ne (Get-Num $_.HealthPct) -and [string]::CompareOrdinal([string]$_.Time, $toS) -le 0 } | Group-Object Battery)) {
+        $rs = @($g.Group | Sort-Object Time)
+        $last = $rs[-1]
+        if ([string]::CompareOrdinal([string]$last.Time, $old) -lt 0) { continue }   # not seen for days: taken out
+        $h = Get-Num $last.HealthPct; $cy = Get-Num $last.Cycles
+        $name = 'Батарея{0}' -f $(if ($last.Battery) { ' ' + $last.Battery } else { '' })
+        $res.Lines.Add(('{0}: тримає {1}% заводської ємності ({2} з {3} Вт·год){4}.' -f $name, (F $h), (F (Get-Num $last.FullWh) '0.#'), (F (Get-Num $last.DesignWh) '0.#'), $(if ($null -ne $cy) { ', циклів заряду {0}' -f (F $cy) } else { '' })))
+        # the trend over up to a year; the estimate wobbles by a percent or two, so nothing is said about less than 2 weeks
+        $lt = ConvertTo-Time ([string]$last.Time)
+        $yearS = Format-Time $lt.AddDays(-365)
+        $first = @($rs | Where-Object { [string]::CompareOrdinal([string]$_.Time, $yearS) -ge 0 })[0]
+        $days = ($lt - (ConvertTo-Time ([string]$first.Time))).TotalDays
+        $drop = (Get-Num $first.HealthPct) - $h
+        if ($days -ge 14) { $res.Lines.Add(('  За {0} дн. спостереження: {1}.' -f (F $days), $(if ($drop -ge 1) { 'мінус {0}% (було {1}%)' -f (F $drop), (F (Get-Num $first.HealthPct)) } else { 'без помітних змін' }))) }
+        $fast = $days -ge 14 -and $drop -ge 10 -and $drop / $days -ge 10 / 60
+        if ($h -lt $BatteryWorn) {
+            $res.Flags.Add(('{0} зношена: тримає лише {1}% заводської ємності. Від неї ноутбук працює помітно менше й може раптово вимикатися, навіть коли показує заряд. Варто замінити. Якщо корпус чи тачпад вигнуло, батарея здулася: вимкніть ноутбук і віддайте майстру.' -f $name, (F $h)))
+            $before = @($rs | Where-Object { [string]::CompareOrdinal([string]$_.Time, $fromS) -lt 0 })
+            if (-not $before.Count -or (Get-Num $before[-1].HealthPct) -ge $BatteryWorn) { $res.Tag = 'батарея зношена' }   # in the subject once, not every day
+        } elseif ($fast) { $res.Flags.Add(('{0} швидко втрачає ємність: мінус {1}% за {2} дн.' -f $name, (F $drop), (F $days))) }
+        else { $res.Oks.Add(('{0}: {1}% заводської ємності.' -f $name, (F $h))) }
+    }
+    if ($res.Lines.Count) { $res.Lines.Add('  Що це означає: 80–90% після кількох років роботи звичайна річ. Нижче 60% батарею час міняти.') }
+    $res
+}
+
+# Devices with an error in Device Manager (devices-<date>.csv, looked at every hour). $DevNow: what the last look
+# found, $null when Windows gave no list.
+function Get-DeviceSection([datetime]$From, [datetime]$To) {
+    $res = @{ Lines = New-Object Collections.Generic.List[string]; Flags = New-Object Collections.Generic.List[string]; Oks = New-Object Collections.Generic.List[string]; Tag = '' }
+    $fromS = Format-Time $From
+    $all = Import-Period 'devices' $To.AddDays(-30) $To.AddSeconds(1) 'Time'   # assigned first: it returns its list wrapped
+    foreach ($g in @($all | Group-Object { '{0}|{1}|{2}' -f $_.HardwareId, $_.Name, $_.Code })) {
+        $rs = @($g.Group | Sort-Object Time)
+        if ([string]::CompareOrdinal([string]$rs[-1].Time, $fromS) -lt 0) { continue }   # over before this period
+        $x = $rs[-1]; $code = [int](Get-Num $x.Code)
+        $first = ConvertTo-Time ([string]$rs[0].Time); $last = ConvertTo-Time ([string]$x.Time)
+        $still = $null -ne $DevNow -and @($DevNow | Where-Object { $_.HardwareId -eq $x.HardwareId -and $_.Name -eq $x.Name -and $_.Code -eq $code }).Count
+        $txt = '«{0}»: {1} (код {2} у диспетчері пристроїв), {3}' -f $x.Name, $x.Problem, $code,
+            $(if ($still) { 'помилка є з {0}' -f $first.ToString('dd.MM HH:mm', $Inv) } else { 'помилка була з {0} до {1}, зараз її немає' -f $first.ToString('dd.MM HH:mm', $Inv), $last.ToString('dd.MM HH:mm', $Inv) })
+        $res.Lines.Add($txt + '.')
+        $res.Flags.Add(('Пристрій {0}. {1}' -f $txt, (Get-DeviceAdvice $code)))
+        if ([string]::CompareOrdinal([string]$rs[0].Time, $fromS) -ge 0) { $res.Tag = 'помилка пристрою' }   # new in this period
+    }
+    if (-not $res.Lines.Count -and $null -ne $DevNow) { $res.Oks.Add('Усі підключені пристрої працюють без помилок.') }
+    $res
+}
+
 function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $rows = Import-Period 'samples' $From $To 'Time'
     $procRows = Import-Period 'procs' $From $To 'Time'
@@ -1092,7 +1150,8 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             1 { if ($pn -match 'Power-Troubleshooter') { $ev.Sleep += $x } }
         }
     }
-    $whea = Get-Ev @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $From; EndTime = $To } 200
+    $wheaG = Get-WheaGroups (Get-Ev @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $From; EndTime = $To } $WheaMax); $wheaG = @($wheaG)
+    $wheaN = [int]($wheaG | Measure-Object Count -Sum).Sum
     # Only the real crash/hang records: ".NET Runtime" also logs id 1000 (Windows' own multi-line telemetry).
     $appEv = Get-Ev @{ LogName = 'Application'; ProviderName = 'Application Error', 'Application Hang'; Id = 1000, 1002; StartTime = $From; EndTime = $To } 500
     $wer = @(Get-Ev @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001; StartTime = $From; EndTime = $To } 300 |
@@ -1296,7 +1355,9 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     if ($crashes.Count) { $tags.Insert(0, $(if ($crashes.Count -gt 1) { 'аварійні вимкнення {0}' -f $crashes.Count } else { 'аварійне вимкнення' })) }
     $crash = @()
     if ($ev.Bsod.Count) { $crash += 'синіх екранів {0}' -f $ev.Bsod.Count }
-    if ($whea.Count) { $crash += 'апаратних помилок WHEA {0}' -f $whea.Count }
+    $wheaBad = @($wheaG | Where-Object { Test-WheaSerious $_ })
+    foreach ($g in $wheaBad) { $flags.Add(('Залізо повідомило про збій (WHEA) — ' + (Format-WheaGroup $g) + '. ' + (Get-WheaAdvice $g.Kind $g.Fatal))) }
+    if ($wheaBad.Count) { $tags.Add('апаратні помилки') }
     if ($ev.GpuReset.Count) { $crash += 'перезапусків відеодрайвера {0}' -f $ev.GpuReset.Count }
     if ($wer.Count) {
         $lkNames = @{ '117' = 'відеодрайвер'; '141' = 'відеоядро'; '144' = 'USB 3'; '193' = 'графіка Windows' }
@@ -1304,8 +1365,16 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $crash += 'драйвер переставав відповідати й Windows його перезапускала (LiveKernelEvent) {0}: {1}' -f $wer.Count, ($lkCodes -join ', ')
     }
     if ($crash.Count) { $flags.Add('Збої: ' + ($crash -join ', ') + '.'); $tags.Add('збої') }
-    elseif (-not $crashes.Count) { $oks.Add('Аварійних вимкнень, синіх екранів і апаратних помилок не було.') }
-    else { $oks.Add('Синіх екранів і апаратних помилок не було.') }
+    elseif (-not $crashes.Count) { $oks.Add($(if ($wheaN) { 'Аварійних вимкнень і синіх екранів не було.' } else { 'Аварійних вимкнень, синіх екранів і апаратних помилок не було.' })) }
+    else { $oks.Add($(if ($wheaN) { 'Синіх екранів не було.' } else { 'Синіх екранів і апаратних помилок не було.' })) }
+    if ($wheaN -and -not $wheaBad.Count) { $oks.Add(('Шина PCIe сама виправила дрібні помилки: {0}. Дані цілі, це нешкідливо.' -f $wheaN)) }
+    $batSec = Get-BatterySection $From $To
+    $devSec = Get-DeviceSection $From $To
+    foreach ($q in $batSec, $devSec) {
+        foreach ($x in $q.Flags) { $flags.Add($x) }
+        foreach ($x in $q.Oks) { $oks.Add($x) }
+        if ($q.Tag) { $tags.Add($q.Tag) }
+    }
     if ($s.idleN -ge (300 / $iv)) {
         $idleAvg = $s.idleCpuSum / $s.idleN
         $topIdle = @($pIdle.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { '{0} {1}%{2}' -f $_.Key, (F ($_.Value / $s.idleN) '0.#'), (& $detText $pDetIdle $_.Key $s.idleN) })
@@ -1443,6 +1512,24 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('ДИСКИ (запис, знос і вільне місце)')
         foreach ($x in $dsk.Lines) { $L.Add($x) }
     }
+    if ($batSec.Lines.Count) {
+        $L.Add('')
+        $L.Add('БАТАРЕЯ (знос)')
+        foreach ($x in $batSec.Lines) { $L.Add($x) }
+    }
+    if ($devSec.Lines.Count) {
+        $L.Add('')
+        $L.Add('ПРИСТРОЇ З ПОМИЛКАМИ (диспетчер пристроїв)')
+        foreach ($x in $devSec.Lines) { $L.Add('  ' + $x) }
+    }
+    if ($wheaG.Count) {
+        $L.Add('')
+        $L.Add('АПАРАТНІ ПОМИЛКИ (WHEA: про них повідомляє саме залізо)')
+        foreach ($g in $wheaG) { $L.Add('  ' + (Format-WheaGroup $g)) }
+        # the serious ones are explained at the top of the report
+        foreach ($x in @($wheaG | Where-Object { -not (Test-WheaSerious $_) } | ForEach-Object { Get-WheaAdvice $_.Kind $_.Fatal } | Select-Object -Unique)) { $L.Add('  Що це означає: ' + $x) }
+        if ($wheaN -ge $WheaMax) { $L.Add(('  Пораховано лише останні {0}, насправді їх більше.' -f $WheaMax)) }
+    }
 
     $L.Add('')
     $L.Add('ПО ГОДИНАХ')
@@ -1525,7 +1612,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('')
         $L.Add(('Сон, режим очікування, вимкнення: {0} {1}, разом {2}.' -f $quiet.Count, (Get-Plural $quiet.Count 'раз' 'рази' 'разів'), (Format-Dur $sleepSec)))
     }
-    $evList = @($ev.Kp41) + @($ev.E6008) + @($ev.Bsod) + @($whea) + @($ev.GpuReset) + @($ev.Disk) + @($ev.LowMem) + @($wer) + @($appEv) | Where-Object { $_ } | Sort-Object TimeCreated
+    $evList = @($ev.Kp41) + @($ev.E6008) + @($ev.Bsod) + @($wheaG | ForEach-Object { $_.Recent }) + @($ev.GpuReset) + @($ev.Disk) + @($ev.LowMem) + @($wer) + @($appEv) | Where-Object { $_ } | Sort-Object TimeCreated
     if ($evList.Count) {
         $L.Add('')
         $L.Add('ПОДІЇ WINDOWS')
@@ -1536,6 +1623,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
                 $dmp = [regex]::Match([string]$x.Properties[15].Value, '-(\d{8}-\d{4})\.dmp')
                 $msg = 'LiveKernelEvent {0}: драйвер не відповідав, Windows його перезапустила{1}' -f $x.Properties[5].Value, $(if ($dmp.Success) { ' (дамп ' + [datetime]::ParseExact($dmp.Groups[1].Value, 'yyyyMMdd-HHmm', $Inv).ToString('dd.MM HH:mm', $Inv) + ')' } else { '' })
             }
+            if ($x.ProviderName -match 'WHEA-Logger') { $wi = Get-WheaInfo $x; if ($wi) { $msg = '{0}: {1}' -f $(if ($wi.Fatal) { 'критична апаратна помилка' } else { 'виправлена апаратна помилка' }), $wi.What } }
             if ($x.Id -eq 41 -and $x.ProviderName -match 'Kernel-Power') { $msg = 'аварійне вимкнення, подробиці вище' }
             if ($x.Id -eq 6008) { $la = Get-6008Time $x; $msg = 'попередній сеанс обірвався' + $(if ($la) { ' ' + $la.ToString('dd.MM о HH:mm:ss', $Inv) } else { '' }) }
             if ($diskLab.ContainsKey([string]$x.RecordId)) { $msg = '{0}: {1}' -f (Get-DiskEventWhat $x.Id), $(if ($diskLab[[string]$x.RecordId]) { $diskLab[[string]$x.RecordId] } else { $msg }) }
@@ -1560,14 +1648,14 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     try {
         [IO.File]::WriteAllText((Join-Path $stage 'summary.txt'), $body, $Utf8Bom)
         for ($d = $From.Date; $d -le $To.Date; $d = $d.AddDays(1)) {
-            foreach ($k in 'samples', 'procs', 'episodes', 'sensors', 'temps', 'oneoff', 'disk') {
+            foreach ($k in 'samples', 'procs', 'episodes', 'sensors', 'temps', 'oneoff', 'disk', 'devices') {
                 $p = Join-Path $DataDir ('{0}-{1}.csv' -f $k, $d.ToString('yyyy-MM-dd', $Inv))
                 if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage }
             }
         }
         $sensInvFile = Join-Path $DataDir 'sensors-inventory.txt'   # not $inv: names are case-insensitive and $Inv is the culture
         if (Test-Path -LiteralPath $sensInvFile) { Copy-Item -LiteralPath $sensInvFile -Destination $stage }
-        if (Test-Path -LiteralPath $SelfTestPath) { Copy-Item -LiteralPath $SelfTestPath -Destination $stage }
+        foreach ($p in $SelfTestPath, $BatteryPath) { if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage } }
         Copy-DataReadme $stage
         $cfgCopy = Read-MonitorConfig $ConfigPath
         [IO.File]::WriteAllText((Join-Path $stage 'monitor-info.txt'), (@(
@@ -1621,7 +1709,7 @@ function Remove-OldFiles {
     $cut = (Get-Date).AddDays(-30)
     $cutDisk = (Get-Date).AddDays(-400)   # the hourly SSD log is tiny and its trend is worth a year
     Get-ChildItem -LiteralPath $DataDir -Filter *.csv -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ne 'selftest.csv' -and $_.LastWriteTime -lt $(if ($_.Name -like 'disk-*') { $cutDisk } else { $cut }) } | Remove-Item -Force -ErrorAction SilentlyContinue
+        Where-Object { $_.Name -notin 'selftest.csv', 'battery.csv' -and $_.LastWriteTime -lt $(if ($_.Name -like 'disk-*') { $cutDisk } else { $cut }) } | Remove-Item -Force -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $SentDir -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut.AddDays(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue
     $old = @(Get-ChildItem -LiteralPath $Outbox -Filter *.zip -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -Skip 14)
     foreach ($z in $old) { Remove-Item -LiteralPath $z.FullName, ([IO.Path]::ChangeExtension($z.FullName, '.txt')) -Force -ErrorAction SilentlyContinue }
@@ -1632,6 +1720,10 @@ function Invoke-Report([string]$Reason) {
     $to = Get-Date
     try {
         [HeatDiag.Watch]::TakeEpisodes() | ForEach-Object { Write-WatchEpisode $_ }
+        # fresh values for the report
+        try { Save-DeviceProblems } catch { Write-Log ('devices: ' + $_.Exception.Message) }
+        try { Save-BatteryHealth } catch { Write-Log ('battery: ' + $_.Exception.Message) }
+        $to = Get-Date
         $r = New-Report $from $to $Reason
         if ($r) {
             $State.lastReportFile = $r.Zip; $State.lastReportSubject = $r.Subject
@@ -1771,7 +1863,7 @@ function Send-Alert([string]$Kind, [string]$What, [string[]]$Lines, [datetime]$A
     try {
         [IO.File]::WriteAllText((Join-Path $stage 'alert.txt'), $body, $Utf8Bom)
         foreach ($d in @($At.Date, $now.Date | Sort-Object -Unique)) {
-            foreach ($k in 'samples', 'sensors', 'temps', 'episodes', 'oneoff', 'procs', 'disk') {
+            foreach ($k in 'samples', 'sensors', 'temps', 'episodes', 'oneoff', 'procs', 'disk', 'devices') {
                 $p = Join-Path $DataDir ('{0}-{1}.csv' -f $k, $d.ToString('yyyy-MM-dd', $Inv))
                 if (Test-Path -LiteralPath $p) { try { Copy-Item -LiteralPath $p -Destination $stage -ErrorAction Stop } catch { } }
             }
@@ -1992,6 +2084,58 @@ function Test-SsdAlerts($H) {
     $State.ssd[$key] = $prev
 }
 
+# Hardware errors Windows wrote since the last look (WHEA-Logger; after a freeze it writes them at the next start).
+# A letter for everything but the PCIe errors the bus corrected itself, and about the same trouble once in 7 days: some
+# firmware reports one old error again at every start. A letter held back by the limits is tried again at the next look.
+$WheaMax = 500
+function Test-WheaAlert {
+    $now = Get-Date
+    $since = ConvertTo-Time ([string]$State.lastWheaCheck)
+    if (-not $since) { $since = if ($PrevLastSample) { $PrevLastSample } else { $now.AddHours(-1) } }
+    $groups = Get-WheaGroups (Get-Ev @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $since } $WheaMax)
+    $news = @($groups | Where-Object { $_ -and ($_.Fatal -or $_.Kind -ne 'pcie') } | Where-Object {
+            $told = ConvertTo-Time ([string]$State.whea[$_.Key])
+            -not ($told -and ($now - $told).TotalDays -lt 7)
+        })
+    if ($news.Count -and $Cfg.alerts -ne $false) {
+        if (-not (Test-AlertAllowed 'whea')) { return }
+        $lines = @('Windows записала апаратну помилку. Про неї повідомило саме залізо, а не програма.', '') + @($news | ForEach-Object { '– ' + (Format-WheaGroup $_) + '.' }) + @('') +
+            @($news | ForEach-Object { Get-WheaAdvice $_.Kind $_.Fatal } | Select-Object -Unique | ForEach-Object { 'Що це означає: ' + $_ }) +
+            @('', 'Про ту саму помилку такий лист приходить не частіше разу на 7 днів, а всі нові є в щоденному звіті.')
+        $names = @{ cpu = 'процесор'; memory = 'памʼять'; pcie = 'пристрій на шині PCIe'; other = 'без подробиць' }
+        $what = 'апаратна помилка ({0})' -f ((@($news | ForEach-Object { $names[$_.Kind] } | Select-Object -Unique)) -join ', ')
+        if (-not (Send-Alert 'whea' $what $lines ([datetime]$news[0].Last))) { return }
+        foreach ($g in $news) { $State.whea[$g.Key] = Format-Time $now }
+    }
+    $State.lastWheaCheck = Format-Time $now
+}
+
+# Devices with an error in Device Manager, once an hour: a row for each while the error is there.
+$DevNow = $null
+function Save-DeviceProblems {
+    $list = Get-DeviceProblems
+    $script:DevNow = $list
+    if ($null -eq $list -or -not $list.Count) { return }
+    $now = Get-Date
+    $rows = New-Object Collections.Generic.List[object]
+    foreach ($d in $list) { $rows.Add(@((Format-Time $now), $d.Name, $d.Class, $d.Code, $d.Problem, $d.HardwareId)) }
+    Add-DataLines 'devices' $DeviceCols $now $rows
+}
+
+# Battery capacity once a day into battery.csv.
+function Save-BatteryHealth {
+    $now = Get-Date
+    $last = ConvertTo-Time ([string]$State.lastBattery)
+    if ($last -and $last.Date -eq $now.Date) { return }
+    $State.lastBattery = Format-Time $now
+    $bats = @(Get-BatteryHealth)
+    if (-not $bats.Count) { return }
+    $txt = ''
+    if (-not (Test-Path -LiteralPath $BatteryPath)) { $txt = ($BatteryCols -join ',') + "`r`n" }
+    foreach ($b in $bats) { $txt += (@((Format-Time $now), $b.Name, $b.DesignWh, $b.FullWh, $b.HealthPct, $b.Cycles) | ForEach-Object { ConvertTo-CsvField $_ }) -join ','; $txt += "`r`n" }
+    [IO.File]::AppendAllText($BatteryPath, $txt, $Utf8Bom)
+}
+
 # The system drive almost full (under 5 GB): Windows slows down and can freeze. Once, then again a day later if still so.
 function Test-SpaceAlert {
     $sp = $script:Space
@@ -2190,6 +2334,7 @@ $LastCfg = $sw.Elapsed.TotalSeconds
 $LastSample = $null
 $LastLoop = $null
 $LastCrashCheck = -1e9
+$LastWhea = -1e9
 $LastSpace = -1e9
 $Space = $null
 $LastDiskLog = -1e9
@@ -2269,6 +2414,7 @@ try {
         try {
             Update-SensorTail
             if ($el -ge 60 -and $el - $LastCrashCheck -ge 1800) { $LastCrashCheck = $el; Test-CrashAlert }
+            if ($el -ge 60 -and $el - $LastWhea -ge 600) { $LastWhea = $el; Test-WheaAlert }
             Test-HeatAlerts
             Test-FreezeAlerts
             Test-SpaceAlert
@@ -2278,6 +2424,9 @@ try {
         if ($el -ge 60 -and $el - $LastDiskLog -ge 3600) {
             $LastDiskLog = $el
             try { Save-DiskHealth } catch { Write-Log ('disk log failed: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber) }
+            # with it: devices with an error, and once a day the battery
+            try { Save-DeviceProblems } catch { Write-Log ('devices: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber) }
+            try { Save-BatteryHealth } catch { Write-Log ('battery: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber) }
         }
         if ($el - $LastNet -ge 300) { $LastNet = $el; try { Test-PoolConnections } catch { } }
         if ($el - $LastCfg -ge 300) { $LastCfg = $el; $Cfg = Read-MonitorConfig $ConfigPath }

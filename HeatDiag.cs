@@ -695,3 +695,60 @@ namespace HeatDiag
         }
     }
 }
+
+namespace HeatDiag
+{
+    public sealed class DeviceProblem { public int Code; public string Class = "", Name = "", Id = ""; }
+
+    // Present devices with a problem code (the yellow mark in Device Manager), asked from the Configuration Manager:
+    // no admin rights, no localized text to parse, well under a second (WMI's Win32_PnPEntity can take half a minute).
+    public static class Devices
+    {
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] private static extern int CM_Get_Device_ID_List_SizeW(out int len, string filter, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] private static extern int CM_Get_Device_ID_ListW(string filter, [Out] char[] buffer, int len, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] private static extern int CM_Locate_DevNodeW(out int node, string id, int flags);
+        [DllImport("cfgmgr32.dll")] private static extern int CM_Get_DevNode_Status(out int status, out int problem, int node, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] private static extern int CM_Get_DevNode_Registry_PropertyW(int node, int prop, out int type, [Out] char[] buffer, ref int bytes, int flags);
+        private const int Present = 0x100, HasProblem = 0x400, DeviceDesc = 1, ClassName = 8, FriendlyName = 13;
+
+        // How many present devices the last call looked at: 0 means the list itself could not be read.
+        public static int Scanned;
+
+        private static string Prop(int node, int prop)
+        {
+            char[] b = new char[512];
+            int bytes = b.Length * 2, type;
+            if (CM_Get_DevNode_Registry_PropertyW(node, prop, out type, b, ref bytes, 0) != 0) return "";
+            string s = new string(b, 0, Math.Min(b.Length, bytes / 2));
+            int z = s.IndexOf('\0');
+            if (z >= 0) s = s.Substring(0, z);
+            if (s.StartsWith("@") && s.LastIndexOf(';') > 0) s = s.Substring(s.LastIndexOf(';') + 1);
+            return s.Trim();
+        }
+
+        public static DeviceProblem[] Problems()
+        {
+            List<DeviceProblem> r = new List<DeviceProblem>();
+            Scanned = 0;
+            int len;
+            if (CM_Get_Device_ID_List_SizeW(out len, null, Present) != 0 || len < 2) return r.ToArray();
+            char[] buf = new char[len + 4096];   // a device may arrive between the two calls
+            if (CM_Get_Device_ID_ListW(null, buf, buf.Length, Present) != 0) return r.ToArray();
+            foreach (string id in new string(buf).Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int node, status, problem;
+                if (CM_Locate_DevNodeW(out node, id, 0) != 0 || CM_Get_DevNode_Status(out status, out problem, node, 0) != 0) continue;
+                Scanned++;
+                if ((status & HasProblem) == 0 || problem == 0) continue;
+                DeviceProblem p = new DeviceProblem();
+                p.Code = problem;
+                p.Id = id;
+                p.Class = Prop(node, ClassName);
+                p.Name = Prop(node, FriendlyName);
+                if (p.Name.Length == 0) p.Name = Prop(node, DeviceDesc);
+                r.Add(p);
+            }
+            return r.ToArray();
+        }
+    }
+}

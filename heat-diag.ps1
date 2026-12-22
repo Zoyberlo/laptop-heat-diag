@@ -387,6 +387,10 @@ if ($HasBattery) {
     $BattDesign = Invoke-Safe 'BatteryStaticData' { (Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData | Select-Object -First 1).DesignedCapacity }
     $BattFull   = Invoke-Safe 'BatteryFullChargedCapacity' { (Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1).FullChargedCapacity }
     $BattCycles = Invoke-Safe 'BatteryCycleCount' { (Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount | Select-Object -First 1).CycleCount }
+    if ($SharedOk -and -not ($BattDesign -and $BattFull)) {   # WMI does not give the factory capacity everywhere
+        $bh = @(Get-BatteryHealth)[0]
+        if ($bh) { $BattDesign = $bh.DesignWh * 1000; $BattFull = $bh.FullWh * 1000; if (-not $BattCycles) { $BattCycles = $bh.Cycles } }
+    }
 }
 
 function ConvertFrom-DeciKelvin($V) { if ($V -and $V -gt 0) { Num ($V / 10 - 273.15) 1 } else { '' } }
@@ -554,6 +558,8 @@ function Get-Events([hashtable]$Filter, [int]$Max = 2000) {
 }
 $EvKpp     = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; StartTime = $Since })
 $EvWhea    = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $Since })
+$WheaGroups = @(); $WheaCount = $EvWhea.Count
+if ($SharedOk) { $WheaGroups = @(Get-WheaGroups $EvWhea | Where-Object { $_ }); $WheaCount = [int]($WheaGroups | Measure-Object Count -Sum).Sum }
 $EvSys     = @(Get-Events @{ LogName = 'System'; Id = 41, 6008, 1074, 1001, 4101, 129, 153, 7, 11, 51, 2004, 12, 13; StartTime = $Since } 3000)
 # Only the real crash/hang records: other providers use the same ids for unrelated text (".NET Runtime" 1000 is
 # Windows' own telemetry, several lines long).
@@ -1682,7 +1688,7 @@ $Net = @($NetSeen.Values | Sort-Object Process, RemoteAddress)
 Save-Csv $Net 'network_connections.csv'
 $MinerPorts = 3333, 3334, 3335, 3336, 4444, 5555, 6666, 7777, 8888, 9999, 10128, 10343, 13333, 14433, 14444, 15555, 17777, 18081, 20535, 45560, 45700
 foreach ($c in $Net) {
-    if ($MinerPorts -contains [int]$c.RemotePort -and $c.Process -notmatch '^(chrome|msedge|firefox|opera|brave|teams|ms-teams|zoom|slack|telegram|outlook|onedrive|svchost)$') {
+    if ($MinerPorts -contains [int]$c.RemotePort -and -not ($SharedOk -and (Test-LocalAddress $c.RemoteAddress)) -and $c.Process -notmatch '^(chrome|msedge|firefox|opera|brave|teams|ms-teams|zoom|slack|telegram|outlook|onedrive|svchost)$') {
         Add-Sec 'review' 'Мережа' ('{0} -> {1}:{2}' -f $c.Process, $c.RemoteAddress, $c.RemotePort) ('порт, типовий для майнінг-пулів; помічено разів: {0}, {1}-{2}' -f $c.Times, $c.FirstSeen, $c.LastSeen)
     }
 }
@@ -2068,7 +2074,12 @@ if ($Shutdowns.Count) {
     foreach ($c in @($Shutdowns | Select-Object -Last 3)) { Flag ('Аварійне вимкнення. ' + $c.Text) }
 } elseif ($kp41.Count) { Flag ('Аварійні вимкнення (Kernel-Power 41): {0}, востаннє {1}. Сюди потрапляє і вимкнення кнопкою під час зависання, і вимкнення від перегріву.' -f $kp41.Count, (Get-LastTime $kp41)) }
 if ($bugchk.Count) { Flag ('Сині екрани (BugCheck): {0}, востаннє {1}.' -f $bugchk.Count, (Get-LastTime $bugchk)) }
-if ($EvWhea.Count) { Flag ('Апаратні помилки WHEA: {0}, востаннє {1}.' -f $EvWhea.Count, (Get-LastTime $EvWhea)) }
+if ($SharedOk) {
+    foreach ($g in $WheaGroups) {
+        $wt = 'Залізо повідомило про збій (WHEA) — ' + (Format-WheaGroup $g) + '. ' + (Get-WheaAdvice $g.Kind $g.Fatal)
+        if (Test-WheaSerious $g) { Flag $wt } else { Info $wt }
+    }
+} elseif ($EvWhea.Count) { Flag ('Апаратні помилки WHEA: {0}, востаннє {1}.' -f $EvWhea.Count, (Get-LastTime $EvWhea)) }
 if ($tdr.Count) { Flag ('Перезапуски відеодрайвера (4101): {0}, востаннє {1}.' -f $tdr.Count, (Get-LastTime $tdr)) }
 if ($liveKe.Count) {
     $lkVideo = @($liveKe | Where-Object { $_.Code -in '117', '141' }).Count
@@ -2084,7 +2095,9 @@ if ($DiskGroups.Count) {
 } elseif ($stor.Count) { Flag ('Збої дисків (тайм-аути, перезапуски, погані блоки): {0}, востаннє {1}.' -f $stor.Count, (Get-LastTime $stor)) }
 if ($lowmem.Count) { Flag ('Попередження про брак памʼяті (Resource-Exhaustion 2004): {0}.' -f $lowmem.Count) }
 if ($hangs.Count) { Info ('Зависання програм: {0} ({1}).' -f $hangs.Count, $hangTop) }
-if ($BadDevices.Count) { Flag ('Пристрої з проблемою драйвера: {0} (коди в problem_devices.txt).' -f (($BadDevices | ForEach-Object { $_.Name }) -join '; ')) }
+$DevProblems = if ($SharedOk) { Get-DeviceProblems } else { $null }
+if ($null -ne $DevProblems) { foreach ($d in $DevProblems) { Flag ('Пристрій «{0}»: {1} (код {2} у диспетчері пристроїв). {3}' -f $d.Name, $d.Problem, $d.Code, (Get-DeviceAdvice $d.Code)) } }
+elseif ($BadDevices.Count) { Flag ('Пристрої з проблемою драйвера: {0} (коди в problem_devices.txt).' -f (($BadDevices | ForEach-Object { $_.Name }) -join '; ')) }
 if ($Av.Count -ge 2) { Info ('Зареєстровано кілька антивірусів: {0}.' -f (($Av | ForEach-Object { $_.displayName }) -join ', ')) }
 $ext = @($Displays | Where-Object { $_.Connection -notmatch '^вбудований' })
 if ($ext.Count) { Info ('Зовнішні монітори: {0}.' -f (($ext | ForEach-Object { '{0} через {1}' -f $_.Monitor, $_.Connection }) -join ', ')) }
@@ -2198,7 +2211,8 @@ $L.Add(('Тепловий журнал (Kernel-Power/Thermal-Operational)     : 
 $L.Add(('Аварійні вимкнення (Kernel-Power 41) / 6008            : {0} / {1}  востаннє {2}' -f $kp41.Count, $ev6008.Count, (Get-LastTime $kp41)))
 foreach ($c in $Shutdowns) { $L.Add(('  {0}  {1}' -f (Format-When $c.Boot), $c.Text)) }
 $L.Add(('Сині екрани (BugCheck)                                 : {0}' -f $bugchk.Count))
-$L.Add(('Апаратні помилки WHEA                                  : {0}' -f $EvWhea.Count))
+$L.Add(('Апаратні помилки WHEA                                  : {0}' -f $WheaCount))
+foreach ($g in $WheaGroups) { $L.Add('  ' + (Format-WheaGroup $g)) }
 $L.Add(('Перезапуски відеодрайвера 4101 / LiveKernelEvent       : {0} / {1} нових{2}' -f $tdr.Count, $liveKe.Count, $(if ($liveKe.Count) { ' (' + (Get-LkeText $liveKe) + ')' } else { '' })))
 if ($liveKeOld.Count) { $L.Add(('  старі звіти, які Windows надсилає повторно           : звітів {0}, спроб {1}' -f $liveKeOld.Count, $liveKeSent)) }
 $L.Add(('Збої дисків (тайм-аути, перезапуски, погані блоки)     : {0}' -f $stor.Count))

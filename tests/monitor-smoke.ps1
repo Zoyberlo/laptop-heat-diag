@@ -18,7 +18,7 @@ try {
     $fail = @()
     if ($p.ExitCode -ne 0) { $fail += "monitor exit code $($p.ExitCode)" }
     if ($logText -notmatch 'started: pid') { $fail += 'the monitor did not start' }
-    if ($logText -match 'sample failed|report failed|write failed|cooling test failed|urgent letters:|disk log failed') { $fail += 'errors in monitor.log' }
+    if ($logText -match 'sample failed|report failed|write failed|cooling test failed|urgent letters:|disk log failed|\s(devices|battery): ') { $fail += 'errors in monitor.log' }
     if ($logText -notmatch 'cooling test result: ') { $fail += 'no cooling test result in monitor.log' }
     $zip = @(Get-ChildItem -LiteralPath (Join-Path $base 'reports') -Recurse -Filter 'report-*.zip' -ErrorAction SilentlyContinue)
     if (-not $zip.Count) { $fail += 'no report zip was built' }
@@ -47,6 +47,12 @@ try {
         if (@($dk | Where-Object { -not $_.Model -or -not $_.Serial }).Count) { $fail += 'SSD log rows without model or serial' }
         if ($txt.Count -and -not $report.Contains('ДИСКИ (запис, знос і вільне місце)')) { $fail += 'SSD log written but the report has no disk section' }
     } else { Write-Host 'no SSD log: smartctl reads no drive here' }
+    $bat = @(Import-Csv -LiteralPath (Join-Path $base 'data\battery.csv') -ErrorAction SilentlyContinue)
+    if ($bat.Count) {
+        Write-Host ('battery: ' + ($bat[0].PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ')
+        if ($txt.Count -and -not $report.Contains('БАТАРЕЯ (знос)')) { $fail += 'battery.csv written but the report has no battery section' }
+    } else { Write-Host 'no battery here' }
+    if ($txt.Count -and -not $report.Contains('Усі підключені пристрої працюють без помилок') -and -not $report.Contains('ПРИСТРОЇ З ПОМИЛКАМИ')) { $fail += 'the report says nothing about devices' }
     $stFile = Join-Path $base 'data\selftest.csv'
     $st = @(Import-Csv -LiteralPath $stFile -ErrorAction SilentlyContinue)
     if ($st.Count -lt 2 -or $st[-1].Status -notmatch '^(ok|aborted: user)$') { $fail += 'no cooling test row' } else { Write-Host ('cooling test: ' + ($st[-1].PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ') }
