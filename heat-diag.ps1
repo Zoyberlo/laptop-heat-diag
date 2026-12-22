@@ -115,7 +115,7 @@ $SharedPath = Join-Path $PSScriptRoot 'mailer.ps1'
 if (Test-Path -LiteralPath $SharedPath) { try { . $SharedPath; $SharedOk = [bool](Get-Command Get-ShutdownInfo -ErrorAction SilentlyContinue) } catch { } }
 
 # Progress for ui.ps1: written to a temp file and moved over, so the window never reads half a file.
-$Status = @{ stage = 'snapshot'; step = ''; phaseSec = 0; phaseTotal = 0; sample = ''; extra = ''; run = $Run; zip = ''; findings = @(); security = @() }
+$Status = @{ stage = 'snapshot'; step = ''; phaseSec = 0; phaseTotal = 0; sample = ''; extra = ''; run = $Run; zip = ''; findings = @(); security = @(); steps = @() }
 # Phase times for the background monitor, so its daily report does not take this run's own load (stress test,
 # Defender scan) for a problem. Written only into the monitor's data folder, and only if that folder exists.
 $OneOffDir = Join-Path $env:USERPROFILE 'HeatDiagMonitor\data'
@@ -613,6 +613,10 @@ Save-Csv (Group-EventList ($EvThermal + $EvPerf)) 'events_thermal_perf_grouped.c
 Step 'Активація, сліди активаторів, ознаки шкідливого ПЗ і майнерів'
 $Sec = New-Object System.Collections.Generic.List[object]
 $SecKeys = @{}
+# Number of the list of security checks, written to summary.txt. The comparison with an earlier run must not call
+# something "new" only because the older version did not look for it: name the new categories in $SecNewIn.
+$SecRev = 2
+$SecNewIn = @{ 2 = @('Заборона запуску', 'Закрита папка', 'Блокування антивіруса', 'Прихована програма', 'Чужий доступ', 'Обмеження Windows', 'Не встановилося') }
 # Severity: high = looks malicious / miner, activator = traces of a piracy activator,
 # review = unusual, check by hand, info = context.
 function Add-Sec([string]$Severity, [string]$Category, [string]$Item, [string]$Detail) {
@@ -971,16 +975,285 @@ function Add-DetectionFindings($Rows) {
     }
 }
 
+# A threat in Defender's history that is already dealt with
+function Test-Cured($F) { $F.Severity -eq 'high' -and $F.Category -eq 'Знахідка Defender' -and [string]$F.Detail -match '^знешкоджено' }
+
 # --- policies that malware and "optimizers" set
 foreach ($sid in $UserSids) {
     $p = Get-ItemProperty "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Policies\System" -ErrorAction SilentlyContinue
     if ($p.DisableTaskMgr -eq 1) { Add-Sec 'high' 'Політика' "Диспетчер завдань заборонено ($sid)" 'Так шкідливе ПЗ ховається від користувача.' }
     if ($p.DisableRegistryTools -eq 1) { Add-Sec 'high' 'Політика' "Редактор реєстру заборонено ($sid)" 'Так шкідливе ПЗ ховається від користувача.' }
 }
+$p = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
+if ($p.DisableTaskMgr -eq 1) { Add-Sec 'high' 'Політика' 'Диспетчер завдань заборонено (для всіх)' 'Так шкідливе ПЗ ховається від користувача.' }
+if ($p.DisableRegistryTools -eq 1) { Add-Sec 'high' 'Політика' 'Редактор реєстру заборонено (для всіх)' 'Так шкідливе ПЗ ховається від користувача.' }
 $wu = $Services | Where-Object { $_.Name -eq 'wuauserv' } | Select-Object -First 1
 if ($wu -and $wu.StartMode -eq 'Disabled') { Add-Sec 'review' 'Windows Update' 'Службу Windows Update вимкнено' 'Її вимикають активатори, «оптимізатори» й деяке шкідливе ПЗ.' }
 if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue).NoAutoUpdate -eq 1) { Add-Sec 'review' 'Windows Update' 'Політика NoAutoUpdate' 'Автоматичні оновлення вимкнено політикою.' }
 if ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')) { Add-Sec 'info' 'Windows Update' 'Очікує перезавантаження' 'Оновлення чекають на перезавантаження; доти обслуговування Windows може навантажувати процесор.' }
+
+# --- who forbids starting programs and opening folders. Trojan miners keep antiviruses away like this: DisallowRun,
+# AppLocker "Deny" rules, folders of antiviruses with a "Deny" permission, firewall rules. Only read, nothing is changed.
+Step '  заборони запуску, закриті папки, приховані програми, користувачі й віддалений доступ'
+$AvRx = 'avast|\bavg|avira|bitdefender|\bcomodo|cezurity|cureit|\bdr\.?\s?web|\beset|\bnod32|emsisoft|f-secure|fortinet|\bg ?data\b|hitman ?pro|kaspersky|\bkvrt|malwarebytes|\bmbam|\bmbsetup|adwcleaner|mcafee|norton|symantec|panda ?(sec|cloud|dome)|roguekiller|sophos|spyhunter|spybot|superantispyware|trend ?micro|unhackme|zemana|360 ?(total|safe|ts)|\bautoruns|\bprocexp|process ?hacker|system ?informer|\banvir|farbar|\bfrst|\brkill|tdsskiller|\bavz|windows defender|msmpeng|mpcmdrun|securityhealth'
+
+function Get-RegList([string]$Key) {
+    $p = Get-ItemProperty -LiteralPath $Key -ErrorAction SilentlyContinue
+    if (-not $p) { return }
+    foreach ($x in $p.PSObject.Properties) { if ($x.Name -notin 'PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider' -and "$($x.Value)") { [string]$x.Value } }
+}
+# What one AppLocker rule forbids: a path, a publisher or a file name; nothing for an "Allow" rule.
+function Get-AppLockerDeny([string]$Xml) {
+    try { $x = ([xml]$Xml).DocumentElement } catch { return }
+    if (-not $x -or $x.GetAttribute('Action') -ne 'Deny') { return }
+    $out = @(foreach ($a in $x.SelectNodes('Conditions/*')) {
+            if ($a.GetAttribute('Path')) { $a.GetAttribute('Path') }
+            elseif ($a.GetAttribute('PublisherName')) { ('{0} {1}' -f $a.GetAttribute('PublisherName'), $a.GetAttribute('ProductName')).Trim() }
+            else { foreach ($f in $a.SelectNodes('FileHash')) { $f.GetAttribute('SourceFileName') } }
+        }) | Where-Object { $_ }
+    if ($out) { $out } else { $x.GetAttribute('Name') }
+}
+# Policies that forbid starting programs. $Roots: HKLM and each loaded user profile (HKEY_USERS\<SID>).
+function Get-LaunchBlocks([string[]]$Roots) {
+    foreach ($root in $Roots) {
+        $ex = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+        $p = Get-ItemProperty -LiteralPath $ex -ErrorAction SilentlyContinue
+        foreach ($n in 'DisallowRun', 'RestrictRun') {
+            if ($p -and [string]$p.$n -notin '', '0') { [pscustomobject]@{ Kind = $n; Root = $root; Programs = @(Get-RegList "$ex\$n") } }
+        }
+        $srp = "$root\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
+        $p = Get-ItemProperty -LiteralPath $srp -ErrorAction SilentlyContinue
+        if ($p -and $null -ne $p.DefaultLevel -and [int64]$p.DefaultLevel -eq 0) { [pscustomobject]@{ Kind = 'SrpDefault'; Root = $root; Programs = @() } }
+        $list = @(foreach ($k in @(Get-ChildItem -LiteralPath "$srp\0\Paths", "$srp\0\Hashes" -ErrorAction SilentlyContinue)) {
+                $v = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+                if ($k.PSParentPath -like '*\Paths') { [string]$v.ItemData } elseif ($v.FriendlyName) { [string]$v.FriendlyName } else { 'файл за хешем' }
+            }) | Where-Object { $_ }
+        if ($list) { [pscustomobject]@{ Kind = 'Srp'; Root = $root; Programs = @($list) } }
+        $deny = @(foreach ($t in @(Get-ChildItem -LiteralPath "$root\SOFTWARE\Policies\Microsoft\Windows\SrpV2" -ErrorAction SilentlyContinue)) {
+                $mode = (Get-ItemProperty -LiteralPath $t.PSPath -ErrorAction SilentlyContinue).EnforcementMode
+                if ($null -ne $mode -and [int]$mode -eq 0) { continue }   # only writes to the log
+                foreach ($k in @(Get-ChildItem -LiteralPath $t.PSPath -ErrorAction SilentlyContinue)) { Get-AppLockerDeny ([string](Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue).Value) }
+            }) | Select-Object -Unique
+        if ($deny) { [pscustomobject]@{ Kind = 'AppLocker'; Root = $root; Programs = @($deny) } }
+    }
+}
+function Get-SidName([string]$Sid) {
+    $known = @{ 'S-1-1-0' = 'усім'; 'S-1-5-11' = 'усім, хто ввійшов'; 'S-1-5-18' = 'системі'; 'S-1-5-32-544' = 'адміністраторам'; 'S-1-5-32-545' = 'користувачам' }
+    if ($known[$Sid]) { return $known[$Sid] }
+    try { ((New-Object Security.Principal.SecurityIdentifier $Sid).Translate([Security.Principal.NTAccount]).Value -split '\\')[-1] } catch { $Sid }
+}
+$BlockKinds = @{
+    DisallowRun = 'список заборонених програм (DisallowRun)'; RestrictRun = 'дозволено лише програми зі списку (RestrictRun)'
+    Srp = 'список заборонених програм (Software Restriction Policies)'; SrpDefault = 'заборонено все, крім дозволеного (Software Restriction Policies)'
+    AppLocker = 'список заборонених програм (AppLocker)'
+}
+$HiveRoots = @('HKLM:') + @($UserSids | ForEach-Object { "Registry::HKEY_USERS\$_" })
+foreach ($b in @(Get-LaunchBlocks $HiveRoots)) {
+    $who = if ($b.Root -eq 'HKLM:') { 'для всіх користувачів' } else { 'для користувача ' + (Get-SidName ($b.Root -replace '^.*\\', '')) }
+    $avList = @($b.Programs | Where-Object { $_ -match $AvRx })
+    if ($avList.Count -and $b.Kind -ne 'RestrictRun') {
+        Add-Sec 'high' 'Заборона запуску' ('{0}, {1}' -f $BlockKinds[$b.Kind], $who) ('Windows не дає запустити антивіруси: {0}. Так троян захищається від перевірки. Усього заборон: {1}.' -f (($avList | Select-Object -First 8) -join ', '), $b.Programs.Count)
+    } else {
+        Add-Sec 'review' 'Заборона запуску' ('{0}, {1}' -f $BlockKinds[$b.Kind], $who) ('{0}Якщо це не налаштування роботи чи школи, хтось обмежив запуск програм навмисно.' -f $(if ($b.Programs.Count) { ('У списку {0}: {1}. ' -f $b.Programs.Count, (($b.Programs | Select-Object -First 8) -join ', ')) } else { '' }))
+    }
+}
+$BlockEv = @(Get-Events @{ LogName = 'Application'; ProviderName = 'Microsoft-Windows-SoftwareRestrictionPolicies'; Id = 865, 866, 867, 868, 882; StartTime = $Since } 200) +
+    @(Get-Events @{ LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8004; StartTime = $Since } 200) + @(Get-Events @{ LogName = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8007; StartTime = $Since } 200)
+if ($BlockEv.Count) {
+    $blockTop = @($BlockEv | Group-Object { Short (([string]$_.Message -split "`n")[0]) 160 } | Sort-Object Count -Descending | Select-Object -First 4 | ForEach-Object { '{0} ×{1}' -f $_.Name, $_.Count })
+    Add-Sec 'review' 'Заборона запуску' 'Windows не дала запустити програми' ('Разів: {0}, востаннє {1}: {2}' -f $BlockEv.Count, (Format-When (@($BlockEv) | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated), ($blockTop -join '; '))
+}
+
+# Folders with a "Deny" permission, or closed even to this check. Junctions (ProgramData\Application Data and the like)
+# always have one: skipped. An inherited rule is reported once, on the folder it was set on.
+function Get-ClosedFolders([string[]]$Roots) {
+    foreach ($root in $Roots) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($d in @(Get-Item -LiteralPath $root -Force) + @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $acl = $null
+            try { $acl = [IO.Directory]::GetAccessControl($d.FullName, 'Access') } catch { [pscustomobject]@{ Path = $d.FullName; Deny = $false; Who = '' }; continue }
+            # reading, writing, adding files and starting programs; a ban on deleting only is a normal protection
+            $deny = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Deny' -and ([int]$_.FileSystemRights -band 0x27) })
+            if ($deny.Count) { [pscustomobject]@{ Path = $d.FullName; Deny = $true; Who = (@($deny | ForEach-Object { Get-SidName $_.IdentityReference.Value } | Select-Object -Unique) -join ', ') } }
+        }
+    }
+}
+$AvInstalled = (@($Av | ForEach-Object { $_.displayName }) + @($Apps | ForEach-Object { $_.DisplayName })) -join ' | '
+$Unreadable = @()
+foreach ($c in @(Get-ClosedFolders @($env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}))) {
+    $leaf = Split-Path $c.Path -Leaf
+    $isAv = $leaf -match $AvRx
+    $ours = $isAv -and $AvInstalled -match [regex]::Escape($Matches[0])   # an installed antivirus protects its own folder
+    if ($ours) { continue }
+    if ($c.Deny -and ($isAv -or $c.Path -eq $env:ProgramData)) { Add-Sec 'high' 'Закрита папка' $c.Path ('Доступ заборонено ({0}){1}. Так троян не дає встановити чи запустити антивірус.' -f $c.Who, $(if ($isAv) { ', хоча такого антивіруса серед програм немає' } else { '' })) }
+    elseif ($c.Deny) { Add-Sec 'review' 'Закрита папка' $c.Path ('Доступ заборонено ({0}). Програма, що користується цією папкою, може не встановитися чи не запуститися.' -f $c.Who) }
+    elseif ($isAv) { Add-Sec 'review' 'Закрита папка' $c.Path 'Папка антивіруса, якого немає серед програм, і її дозволи не читаються.' }
+    else { $Unreadable += $c.Path }
+}
+if ($IsAdmin -and $Unreadable.Count) { Add-Sec 'info' 'Закрита папка' 'Папки, закриті навіть для адміністратора' ('{0}. Для системних папок Windows це нормально.' -f (($Unreadable | Select-Object -First 12) -join '; ')) }
+
+# Outgoing traffic of an antivirus blocked in the firewall. Incoming "block" rules mean nothing: Windows adds one each
+# time somebody presses "Cancel" in its question about a program.
+function Get-FirewallAvBlocks([string[]]$Rules) {
+    foreach ($r in $Rules) {
+        if ($r -notmatch '\|Action=Block\|' -or $r -notmatch '\|Active=TRUE\|' -or $r -notmatch '\|Dir=Out\|') { continue }
+        $app = if ($r -match '\|App=([^|]+)') { $Matches[1] } else { '' }
+        $nm = if ($r -match '\|Name=([^|]+)') { $Matches[1] } else { '' }
+        if ("$nm`n$app" -match $AvRx) { if ($app) { $app } else { $nm } }
+    }
+}
+$fwAv = @(Get-FirewallAvBlocks @(Get-RegList 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules') | Select-Object -Unique)
+if ($fwAv.Count) { Add-Sec 'high' 'Блокування антивіруса' 'Брандмауер не пускає антивірус в інтернет' ('Без інтернету він не оновлює бази: {0}' -f (($fwAv | Select-Object -First 8) -join '; ')) }
+
+# --- things hidden from the user in Explorer and Settings
+foreach ($r in $HiveRoots) {
+    $who = if ($r -eq 'HKLM:') { 'для всіх користувачів' } else { 'для користувача ' + (Get-SidName ($r -replace '^.*\\', '')) }
+    $p = Get-ItemProperty -LiteralPath "$r\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" -ErrorAction SilentlyContinue
+    $lim = @()
+    if ([int64]$p.NoControlPanel -ne 0) { $lim += 'Панель керування й Параметри' }
+    if ([int64]$p.NoFolderOptions -ne 0) { $lim += 'параметри папок (показ прихованих файлів)' }
+    if ([int64]$p.NoRun -ne 0) { $lim += 'вікно «Виконати»' }
+    if ([int64]$p.NoViewOnDrive -ne 0) { $lim += 'відкривання дисків' }
+    if ([string]$p.SettingsPageVisibility -match 'windowsdefender|hide:') { $lim += 'сторінки Параметрів (' + $p.SettingsPageVisibility + ')' }
+    if ([int64](Get-ItemProperty -LiteralPath "$r\SOFTWARE\Policies\Microsoft\Windows\System" -ErrorAction SilentlyContinue).DisableCMD -ne 0) { $lim += 'командний рядок' }
+    if ($lim.Count) { Add-Sec 'review' 'Обмеження Windows' ("Заборонено $who") (('{0}. Якщо це не налаштування роботи чи школи, хтось сховав їх навмисно.' -f ($lim -join '; '))) }
+}
+$dms = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' -ErrorAction SilentlyContinue).DisableMSI
+if ($null -ne $dms -and [int]$dms -ge 1) { Add-Sec 'review' 'Обмеження Windows' "Встановлення програм (MSI) заборонено: DisableMSI = $dms" 'Програми з інсталятором .msi не встановляться.' }
+
+# --- programs that would not install (Windows Installer only): the last result of each product
+function Get-FailedInstalls($Rows) {
+    foreach ($g in @($Rows | Group-Object Product)) {
+        $x = $g.Group | Sort-Object Time | Select-Object -Last 1
+        if ([int]$x.Code -in 0, 1602, 1605, 1638, 1641, 3010) { continue }   # fine, cancelled by the user, already there, restart
+        [pscustomobject]@{ Product = $g.Name; Code = [int]$x.Code; Time = $x.Time; N = @($g.Group | Where-Object { [int]$_.Code -eq [int]$x.Code }).Count }
+    }
+}
+$MsiRows = @(Get-Events @{ LogName = 'Application'; ProviderName = 'MsiInstaller'; Id = 1033; StartTime = $Since } 1000 | Where-Object { $_.Properties.Count -ge 4 -and [string]$_.Properties[3].Value -match '^\d+$' } |
+        ForEach-Object { [pscustomobject]@{ Time = $_.TimeCreated; Product = [string]$_.Properties[0].Value; Code = [string]$_.Properties[3].Value } })
+foreach ($f in @(Get-FailedInstalls $MsiRows | Where-Object { $_ })) {
+    $why = switch ($f.Code) { 1625 { 'заборонено політикою Windows' } 1601 { 'служба Windows Installer недоступна' } 1618 { 'саме тоді встановлювалася інша програма' } default { 'загальна помилка встановлення' } }
+    Add-Sec $(if ($f.Code -in 1625, 1601) { 'review' } else { 'info' }) 'Не встановилося' $f.Product ('Код {0}: {1}. Спроб: {2}, востаннє {3}.' -f $f.Code, $why, $f.N, (Format-When $f.Time))
+}
+
+# --- hidden programs. A file marked Hidden + System does not show up in Explorer even with "show hidden files" on.
+# Own walk with a time limit, level by level: Get-ChildItem -Recurse needs over ten seconds for AppData alone.
+$HiddenCut = $false
+function Find-HiddenPrograms([string[]]$Roots, [int]$Depth = 3, [double]$LimitSec = 15) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $q = New-Object Collections.Generic.Queue[object]
+    foreach ($r in $Roots) { if ($r -and [IO.Directory]::Exists($r)) { $q.Enqueue([pscustomobject]@{ Dir = [IO.DirectoryInfo]$r; Level = 0; InHidden = $false }) } }
+    while ($q.Count) {
+        if ($timer.Elapsed.TotalSeconds -ge $LimitSec) { $script:HiddenCut = $true; break }
+        $w = $q.Dequeue()
+        try { $items = $w.Dir.GetFileSystemInfos() } catch { continue }
+        foreach ($i in $items) {
+            $a = [int]$i.Attributes
+            if ($a -band 0x400) { continue }                          # link or cloud file
+            $both = ($a -band 6) -eq 6                                # Hidden + System
+            if ($a -band 0x10) {
+                # browser caches and the installers' cache are marked like this by Windows itself
+                if ($w.Level -lt $Depth -and $i.Name -notmatch '^(Package Cache|INetCache|INetCookies|INetHistory|Temporary Internet Files|History|Cookies)$') { $q.Enqueue([pscustomobject]@{ Dir = $i; Level = $w.Level + 1; InHidden = ($w.InHidden -or $both) }) }
+            } elseif (($w.InHidden -or ($a -band 2)) -and $i.Extension -match '^\.(exe|scr|com|pif|bat|cmd|vbs|vbe|js|jse|wsf|ps1)$') {
+                [pscustomobject]@{ Path = $i.FullName; Hard = ($both -or $w.InHidden); SizeMB = [math]::Round($i.Length / 1MB, 1); Created = $i.CreationTime }
+            }
+        }
+    }
+}
+$HidFiles = @(Find-HiddenPrograms @($env:ProgramData, "$env:SystemDrive\Users\Public", "$env:windir\Temp") 3 15) +
+    @(Find-HiddenPrograms @($UserDirs | ForEach-Object { (Join-Path $_.FullName 'AppData\Roaming'), (Join-Path $_.FullName 'AppData\Local') }) 2 15)
+if ($HiddenCut) { $Notes.Add('Пошук прихованих програм зупинено за часом: переглянуто не всі папки') }
+$HidRows = @(foreach ($f in @($HidFiles | Sort-Object { -not $_.Hard } | Select-Object -First 80)) {
+        $sig = Get-Sig $f.Path
+        [pscustomobject]@{ Path = $f.Path; HiddenAndSystem = $f.Hard; SizeMB = $f.SizeMB; Created = (Format-When $f.Created); Signature = $sig.Status; Signer = $sig.Signer }
+    })
+Save-Csv $HidRows 'hidden_programs.csv'
+foreach ($f in @($HidRows | Where-Object { $_.Signature -ne 'Valid' })) {
+    Add-Sec $(if ($f.HiddenAndSystem) { 'high' } else { 'review' }) 'Прихована програма' $f.Path ('Без дійсного підпису ({0}), {1} МБ, створено {2}. {3}' -f $f.Signature, (Num $f.SizeMB), $f.Created,
+        $(if ($f.HiddenAndSystem) { 'Файл або його папку позначено як прихований системний: Провідник не показує таке, навіть коли увімкнено показ прихованих файлів. Так ховаються майнери.' } else { 'Файл позначено як прихований.' }))
+}
+# Folders one well-known family of trojan miners makes; the sound driver of Realtek does not live there.
+foreach ($n in 'RealtekHD', 'ReaItekHD', 'WindowsTask', 'Windows Tasks Service') {
+    $d = Join-Path $env:ProgramData $n
+    if (-not (Test-Path -LiteralPath $d)) { continue }
+    $exes = @(Get-ChildItem -LiteralPath $d -Recurse -Force -File -Filter '*.exe' -ErrorAction SilentlyContinue | Select-Object -First 5)
+    Add-Sec $(if ($exes.Count) { 'high' } else { 'review' }) 'Прихована програма' $d $(if ($exes.Count) { 'У папці з такою назвою відома родина троянів тримає майнер: {0}. Справжній драйвер звуку Realtek живе не тут.' -f (($exes | ForEach-Object { $_.Name }) -join ', ') } else { 'Папку з такою назвою створює відома родина троянів-майнерів. Програм у ній зараз немає: схоже на залишок після чищення.' })
+}
+
+# --- somebody else's access: Windows users, administrators, Remote Desktop, remote control programs
+function Get-AccountFindings($Users, [string[]]$AdminSids, [string[]]$HiddenNames, [hashtable]$NewSids) {
+    foreach ($u in $Users) {
+        if (-not $u.Enabled) { continue }
+        $sid = [string]$u.Sid; $isAdm = $AdminSids -contains $sid; $rid = ($sid -split '-')[-1]
+        $adm = if ($isAdm) { ' з правами адміністратора' } else { '' }
+        if ($rid -eq '500') { [pscustomobject]@{ Severity = 'review'; Item = 'Увімкнено вбудованого адміністратора: ' + $u.Name; Detail = 'Зазвичай він вимкнений. Якщо його вмикали не ви, хтось лишив собі вхід.' } }
+        elseif ($rid -eq '501') { [pscustomobject]@{ Severity = 'review'; Item = 'Увімкнено гостя: ' + $u.Name; Detail = 'У Windows 10 і 11 гість завжди вимкнений: його хтось увімкнув.' } }
+        # programs that make themselves a hidden user: VMware, NVIDIA, SQL Server...
+        elseif ($HiddenNames -contains $u.Name -and $u.Name -notmatch '^(__vmware|UpdatusUser|HomeGroupUser|ASPNET|IUSR|SQL|postgres|WsiAccount|sshd|cyg_server|LogMeIn|CodeMeter)') {
+            [pscustomobject]@{ Severity = $(if ($isAdm) { 'high' } else { 'review' }); Item = 'Прихований користувач: ' + $u.Name; Detail = ('Обліковий запис{0} сховано з екрана входу. Трояни створюють таких, щоб заходити на ноутбук здалеку.' -f $adm) }
+        }
+        elseif ($NewSids.ContainsKey($sid)) { [pscustomobject]@{ Severity = 'review'; Item = 'Новий користувач: ' + $u.Name; Detail = ('Обліковий запис{0}, {1}. Якщо його створювали не ви, вилучіть.' -f $adm, $NewSids[$sid]) } }
+    }
+}
+function Get-AdminSids {
+    $name = ((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value -split '\\')[-1]
+    foreach ($m in @(([ADSI]"WinNT://$env:COMPUTERNAME/$name,group").psbase.Invoke('Members'))) {
+        (New-Object Security.Principal.SecurityIdentifier ([byte[]]$m.GetType().InvokeMember('objectSid', 'GetProperty', $null, $m, $null)), 0).Value
+    }
+}
+$WinUsers = @(Invoke-Safe 'Користувачі Windows' { Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Sid = $_.SID; Enabled = -not $_.Disabled } } })
+$AdminSids = @(Invoke-Safe 'Група адміністраторів' { Get-AdminSids })
+$HiddenUsers = @()
+$ul = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -ErrorAction SilentlyContinue
+if ($ul) { $HiddenUsers = @($ul.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$' -and [string]$_.Value -eq '0' } | ForEach-Object { $_.Name }) }
+# The Security log says who was added; the first two days after Windows was installed are the owner's own setup.
+$NewSids = @{}
+$afterSetup = if ($os.InstallDate -is [datetime] -and $os.InstallDate.AddDays(2) -gt $Since) { $os.InstallDate.AddDays(2) } else { $Since }
+foreach ($e in @(Get-Events @{ LogName = 'Security'; Id = 4720, 4732; StartTime = $afterSetup } 200 | Sort-Object TimeCreated)) {
+    try {
+        if ($e.Id -eq 4720) { $NewSids[[string]$e.Properties[2].Value] = 'створено ' + (Format-When $e.TimeCreated) }
+        elseif ([string]$e.Properties[4].Value -eq 'S-1-5-32-544' -and -not $NewSids.ContainsKey([string]$e.Properties[1].Value)) { $NewSids[[string]$e.Properties[1].Value] = 'став адміністратором ' + (Format-When $e.TimeCreated) }
+    } catch { }
+}
+foreach ($x in @(Get-AccountFindings $WinUsers $AdminSids $HiddenUsers $NewSids)) { Add-Sec $x.Severity 'Чужий доступ' $x.Item $x.Detail }
+$onUsers = @($WinUsers | Where-Object { $_.Enabled })
+if ($onUsers.Count) { Add-Sec 'info' 'Користувачі Windows' ((@($onUsers | ForEach-Object { $_.Name + $(if ($AdminSids -contains $_.Sid) { ' (адміністратор)' } else { '' }) })) -join ', ') 'Увімкнені облікові записи. Тут мають бути лише ваші.' }
+
+$tsKey = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -ErrorAction SilentlyContinue
+$tsPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -ErrorAction SilentlyContinue
+$rdpDeny = if ($null -ne $tsPol.fDenyTSConnections) { $tsPol.fDenyTSConnections } else { $tsKey.fDenyTSConnections }
+if ($null -ne $rdpDeny -and [int]$rdpDeny -eq 0) { Add-Sec 'review' 'Чужий доступ' 'Віддалений робочий стіл увімкнено' 'До ноутбука можна зайти з іншого компʼютера. Якщо ви цим не користуєтеся, вимкніть: Параметри → Система → Віддалений робочий стіл.' }
+$tsDll = [Environment]::ExpandEnvironmentVariables([string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TermService\Parameters' -ErrorAction SilentlyContinue).ServiceDll)
+$rdpWrap = Join-Path $env:ProgramFiles 'RDP Wrapper'
+if ($tsDll -and $tsDll -notmatch '\\System32\\termsrv\.dll$') { Add-Sec 'high' 'Чужий доступ' 'Службу віддаленого робочого столу підмінено' "$tsDll замість termsrv.dll. Так роблять RDP Wrapper і трояни, щоб хтось заходив на ноутбук непомітно для вас. Якщо ви не ставили це самі, це чужий доступ." }
+elseif (Test-Path -LiteralPath $rdpWrap) { Add-Sec 'review' 'Чужий доступ' $rdpWrap 'Папка RDP Wrapper: програма дозволяє заходити на ноутбук здалеку, поки ним користуються. Її ставлять і трояни.' }
+$rdpIn = @(Get-Events @{ LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Id = 21, 25; StartTime = $Since } 500 | Where-Object { $_.Properties.Count -ge 3 -and [string]$_.Properties[2].Value -match '^[0-9a-fA-F]*[.:][0-9a-fA-F.:%]+$' })
+if ($rdpIn.Count) { Add-Sec 'review' 'Чужий доступ' 'На ноутбук заходили через віддалений робочий стіл' ('Разів: {0}, востаннє {1}, з адрес: {2}' -f $rdpIn.Count, (Format-When ($rdpIn | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated), ((@($rdpIn | ForEach-Object { [string]$_.Properties[2].Value } | Select-Object -Unique | Select-Object -First 5)) -join ', ')) }
+
+$RemoteTools = [ordered]@{
+    'AnyDesk' = 'anydesk'; 'TeamViewer' = 'teamviewer'; 'RustDesk' = 'rustdesk'; 'Remote Manipulator System (RMS)' = 'rutserv|rfusclient|rmanservice|remote manipulator'
+    'Ammyy Admin' = 'ammyy'; 'AeroAdmin' = 'aeroadmin'; 'Radmin' = 'radmin(?! ?vpn)|rserver3'; 'VNC' = 'ultravnc|uvnc|tightvnc|tvnserver|realvnc|winvnc|vncserver'
+    'LiteManager' = 'litemanager|romserver|romfusclient'; 'Supremo' = '\bsupremo'; 'ScreenConnect' = 'screenconnect|connectwise control'; 'Splashtop' = 'splashtop'
+    'MeshAgent' = 'mesh ?agent'; 'NetSupport' = 'netsupport'; 'DWAgent' = 'dwagent'; 'Getscreen' = 'getscreen'; 'UltraViewer' = 'ultraviewer'
+    'Chrome Remote Desktop' = 'chromoting|chrome remote desktop'; 'Parsec' = '\bparsec'; 'LogMeIn' = 'logmein(?! ?hamachi)'; 'SimpleHelp' = 'simplehelp|simple-help'; 'Atera' = '\batera'
+}
+# $Entries: one text per installed program, service and running process ("app|...", "service|...", "process|...")
+function Get-RemoteTools([string[]]$Entries) {
+    foreach ($k in $RemoteTools.Keys) {
+        $m = @($Entries | Where-Object { $_ -match $RemoteTools[$k] })
+        if (-not $m.Count) { continue }
+        $installed = @($m | Where-Object { $_ -like 'app|*' }).Count -gt 0
+        # a trojan brings these along without an entry in the list of programs
+        [pscustomobject]@{ Name = $k; Installed = $installed; Hidden = (-not $installed -and $k -match 'RMS|MeshAgent|NetSupport|LiteManager'); Where = (($m[0] -split '\|', 2)[1]) }
+    }
+}
+$RemoteFound = @(Get-RemoteTools (@($Apps | ForEach-Object { 'app|' + $_.DisplayName }) + @($Services | ForEach-Object { 'service|{0} {1} {2}' -f $_.Name, $_.DisplayName, $_.PathName }) +
+            @(Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique | ForEach-Object { 'process|' + $_ })))
+foreach ($t in $RemoteFound) {
+    if ($t.Hidden) { Add-Sec 'high' 'Чужий доступ' ('Програма віддаленого керування {0}' -f $t.Name) ('Її немає в списку встановлених програм, але вона є в системі: {0}. Так її приносять трояни, щоб керувати ноутбуком здалеку.' -f $t.Where) }
+    else { Add-Sec 'review' 'Чужий доступ' ('Програма віддаленого керування {0}' -f $t.Name) 'Дає керувати ноутбуком здалеку. Якщо її ставили не ви й не той, кому ви довіряєте, видаліть.' }
+}
 
 # --- hosts file, network adapters, DNS cache
 $HostsLines = @(Get-Content -LiteralPath "$env:windir\System32\drivers\etc\hosts" -ErrorAction SilentlyContinue | ForEach-Object { ($_ -replace '#.*$', '').Trim() } | Where-Object { $_ })
@@ -1011,7 +1284,7 @@ $SysProcDirs = @{
 function Test-Processes {
     foreach ($p in @(Get-CimInstance Win32_Process -Property ProcessId, Name, ExecutablePath, CommandLine -ErrorAction SilentlyContinue)) {
         if ($p.ProcessId -eq $PID) { continue }
-        $name = [string]$p.Name; $path = [string]$p.ExecutablePath; $cmd = [string]$p.CommandLine
+        $name = [string]$p.Name; $path = [string]$p.ExecutablePath -replace '^\\\\\?\\', ''; $cmd = [string]$p.CommandLine   # "\\?\C:\Windows\..." is the same folder
         $item = '{0} (pid {1})' -f $name, $p.ProcessId
         if ("$name $path $cmd" -match $MinerRx -or $cmd -match $MinerCmdRx) { Add-Sec 'high' 'Процес' $item "схоже на майнер: $cmd" }
         elseif ("$name $path" -match $ActRx) { Add-Sec 'activator' 'Процес' $item "$path $cmd" }
@@ -2132,6 +2405,97 @@ if ($IdleRows.Count -ge 3 -and $ActiveRows.Count -ge 3 -and $sCpuIdle.Avg -ge 15
     Flag ('Навантаження процесора зростає, коли ноутбук ніхто не чіпає: у простої в середньому {0}%, під час роботи {1}%. Так поводяться приховані майнери, але й обслуговування Windows (перевірка Defender, індексування, оновлення). Найбільше в простої: {2}' -f (S $sCpuIdle Avg), (S $sCpuActive Avg), $IdleTopText)
 }
 if ($IdleRows.Count -lt 3) { Info ('Ноутбук лишався без дій (від {0} с без миші й клавіатури) лише в {1} замірах: щоб порівняти простій і роботу, його треба довше не чіпати.' -f $IdleThreshold, $IdleRows.Count) }
+# --- security: what to look at besides the threats (the window shows those by themselves), the comparison with the
+# earlier checks of this laptop, and what to do next
+$RemoteItem = 'Програма віддаленого керування '
+foreach ($g in @($Sec | Where-Object { $_.Severity -eq 'review' -and $_.Category -in 'Заборона запуску', 'Закрита папка', 'Обмеження Windows', 'Чужий доступ' -and -not $_.Item.StartsWith($RemoteItem) } | Group-Object Category)) {
+    $items = Short ((@($g.Group | ForEach-Object { $_.Item })) -join '; ') 400
+    if ($g.Name -eq 'Чужий доступ') { Flag ('Перевірте, чи це ваше: {0}. Якщо це зробили не ви й не людина, якій ви довіряєте, приберіть.' -f $items) }
+    else { Flag ('{0}: {1}. Якщо це не налаштування роботи чи школи, хтось зробив так навмисно.' -f $g.Name, $items) }
+}
+$remote = @($Sec | Where-Object { $_.Severity -eq 'review' -and $_.Item.StartsWith($RemoteItem) } | ForEach-Object { $_.Item.Substring($RemoteItem.Length) })
+if ($remote.Count) { Info ('Ноутбуком можна керувати здалеку через: {0}. Якщо це ставили не ви й не людина, якій ви довіряєте, видаліть.' -f ($remote -join ', ')) }
+$cured = @($Sec | Where-Object { Test-Cured $_ })
+if ($cured.Count) { Info ('Defender уже знешкодив загроз: {0} ({1}). Якщо якусь із цих програм ви встигли запустити, змініть паролі з іншого пристрою.' -f $cured.Count, (Short ((@($cured | ForEach-Object { ($_.Item -split ', ')[0] } | Select-Object -Unique)) -join '; ') 200)) }
+# The same finding in two runs: without the process number and the random tail of a per-user service.
+function Get-SecKey($F) { (('{0}|{1}' -f $F.Category, $F.Item) -replace '\s*\(pid \d+\)', '') -replace '_[0-9a-f]{5,8}$', '' }
+function Get-SecIndex($Rows) {
+    $h = @{}
+    foreach ($x in @($Rows)) { if ($x -and $x.Severity -in 'high', 'activator', 'review') { $k = Get-SecKey $x; if (-not $h.ContainsKey($k)) { $h[$k] = $x } } }
+    $h
+}
+# Finished earlier runs on this laptop, newest first. A new version is often unpacked next to the old one: $Dirs has
+# the reports folders of both.
+function Get-SecHistory([string[]]$Dirs, [string]$Pc, [string]$Skip, [int]$Max = 10) {
+    $rx = '^' + [regex]::Escape($Pc) + '_(\d{8}-\d{6})$'
+    $runs = @(foreach ($d in @($Dirs | Where-Object { $_ } | Select-Object -Unique)) {
+            foreach ($r in @(Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue)) { if ($r.FullName -ne $Skip -and $r.Name -match $rx) { [pscustomobject]@{ Path = $r.FullName; Stamp = $Matches[1] } } }
+        })
+    foreach ($r in @($runs | Sort-Object Stamp -Descending | Select-Object -First $Max)) {
+        try {
+            $t = [IO.File]::ReadAllText((Join-Path $r.Path 'summary.txt'))
+            if ($t -notmatch 'Права адміністратора\s*:\s*(так|ні)') { continue }
+            $adm = $Matches[1] -eq 'так'
+            $rev = if ($t -match 'Перелік перевірок безпеки: (\d+)') { [int]$Matches[1] } else { 1 }
+            $csv = Join-Path $r.Path 'security_findings.csv'
+            [pscustomobject]@{ Time = [datetime]::ParseExact($r.Stamp, 'yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture); Admin = $adm; Rev = $rev; Rows = $(if (Test-Path -LiteralPath $csv) { @(Import-Csv -LiteralPath $csv) } else { @() }) }
+        } catch { }
+    }
+}
+# $History: Get-SecHistory of the runs with the same rights. Gone and Same leave out old traces (Defender's history, DNS
+# cache, Prefetch, typed commands): they go away with time, not because somebody cleaned the laptop.
+function Compare-SecRuns($Now, $History) {
+    $hist = @($History | Where-Object { $_ })
+    if (-not $hist.Count) { return $null }
+    $traces = 'Знахідка Defender', 'Кеш DNS', 'Запускався раніше (Prefetch)', 'Історія PowerShell', 'Історія Win+R'
+    $cur = Get-SecIndex $Now; $prev = Get-SecIndex $hist[0].Rows
+    $older = @{}
+    foreach ($h in @($hist | Select-Object -Skip 1)) { foreach ($k in (Get-SecIndex $h.Rows).Keys) { $older[$k] = 1 } }
+    $fresh = @(foreach ($k in $SecNewIn.Keys) { if ($k -gt $hist[0].Rev) { $SecNewIn[$k] } })
+    $res = [pscustomobject]@{ Time = $hist[0].Time; Gone = @(); Back = @(); New = @(); Unchecked = @(); Same = @() }
+    foreach ($k in $prev.Keys) { if (-not $cur.ContainsKey($k) -and $prev[$k].Category -notin $traces) { $res.Gone += $prev[$k] } }
+    foreach ($k in $cur.Keys) {
+        $x = $cur[$k]
+        if ($prev.ContainsKey($k)) { if ($x.Category -notin $traces) { $res.Same += $x } }
+        elseif ($older.ContainsKey($k) -and $x.Category -notin $traces) { $res.Back += $x }
+        elseif ($x.Category -in $fresh) { $res.Unchecked += $x }
+        else { $res.New += $x }
+    }
+    $res
+}
+# What to do when signs of malware were found. $Findings: the high ones. This program itself removes nothing.
+function Get-CleanSteps($Findings) {
+    $bad = @($Findings | Where-Object { $_ -and $_.Severity -eq 'high' -and $_.Category -ne 'Продаж інтернет-каналу' -and -not (Test-Cured $_) })
+    if (-not $bad.Count) { return }
+    $cats = @($bad | ForEach-Object { $_.Category })
+    'Поки ноутбук не вичищено, не вводьте на ньому паролів і даних карток.'
+    'Збережіть роботу й запустіть автономну перевірку Defender: Безпека Windows → Захист від вірусів і загроз → Параметри сканування → «Перевірка Microsoft Defender в автономному режимі». Ноутбук перезапуститься й перевірить диск ще до запуску Windows, приблизно 15 хвилин. Якщо такого пункту немає, бо стоїть інший антивірус, запустіть повну перевірку ним.'
+    if (@($cats | Where-Object { $_ -in 'Заборона запуску', 'Закрита папка', 'Блокування антивіруса', 'Політика', 'Підміна запуску (IFEO)' }).Count) { 'Антивірус може не встановлюватися чи одразу закриватися: його блокують (див. знахідки). Автономна перевірка працює, коли троян ще не запущено, тому починайте з неї.' }
+    if (@($cats | Where-Object { $_ -eq 'Чужий доступ' }).Count) { 'Є ознаки, що на ноутбук може заходити хтось інший. Відключіть його від інтернету, доки не приберете чужих користувачів і програми віддаленого керування.' }
+    'З іншого пристрою, наприклад телефона, змініть паролі: спершу пошту, потім банк, соцмережі та ігри. Вийдіть у них з усіх сеансів і ввімкніть двоетапний вхід: троян міг забрати паролі, збережені в браузері.'
+    'Після чищення запустіть цю перевірку ще раз. Розділ «Порівняння з попередньою перевіркою» покаже, що зникло, а що повернулося.'
+    'Якщо щось повернулося, надійніше зберегти свої файли й перевстановити Windows з нуля.'
+    'Якщо чистите з майстром або ШІ, дайте архів звіту. Нехай спершу покаже, що саме хоче видалити, і створить точку відновлення. Ця програма сама нічого не видаляє.'
+}
+function Format-SecItems($Items, [int]$Max = 5) {
+    $a = @($Items | Sort-Object { @{ high = 0; activator = 1; review = 2; info = 3 }[[string]$_.Severity] }, Category, Item)
+    ((@($a | Select-Object -First $Max | ForEach-Object { '{0}: {1}' -f $_.Category, $_.Item })) -join '; ') + $(if ($a.Count -gt $Max) { ' та ще {0}' -f ($a.Count - $Max) } else { '' })
+}
+$SecHistDirs = @($OutDir)
+if ((Split-Path $OutDir -Leaf) -eq 'reports') {
+    $up = Split-Path (Split-Path $OutDir -Parent) -Parent
+    if ($up) { $SecHistDirs += @(Get-ChildItem -LiteralPath $up -Directory -Filter '*heat-diag*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'reports' }) }
+}
+$SecDiff = Compare-SecRuns $Sec @(Get-SecHistory $SecHistDirs $env:COMPUTERNAME $Run | Where-Object { $_.Admin -eq [bool]$IsAdmin })
+$CleanSteps = @(Get-CleanSteps $Sec)
+if ($SecDiff) {
+    $dt = Format-When $SecDiff.Time
+    $bad = { param($Items) @($Items | Where-Object { $_.Severity -in 'high', 'activator' }) }
+    $dGone = @(& $bad $SecDiff.Gone); $dBack = @(& $bad $SecDiff.Back); $dNew = @(& $bad $SecDiff.New)
+    if ($dBack.Count) { Flag ('Повернулося після чищення: {0}. У минулій перевірці ({1}) цього вже не було: щось відновлює його само.' -f (Format-SecItems $dBack), $dt) }
+    if ($dNew.Count) { Flag ('Нове від минулої перевірки ({0}): {1}.' -f $dt, (Format-SecItems $dNew)) }
+    if ($dGone.Count) { Info ('Зникло від минулої перевірки ({0}): {1}.' -f $dt, (Format-SecItems $dGone)) }
+}
 if (-not $Flags.Count) { Info 'За цю перевірку нічого помітного. Повторіть її, коли ноутбук гарячий, або запустіть з -Minutes 240, щоб упіймати зависання.' }
 
 $L = New-Object System.Collections.Generic.List[string]
@@ -2154,7 +2518,21 @@ $L.Add('=== Активатори, шкідливе ПЗ, майнери (HIGH = 
 $L.Add(('Перевірка Defender: {0}; знахідок в історії Defender: {1}' -f $ScanInfo, $Detections.Count))
 if (-not $nHigh -and -not $nAct) { $L.Add('Ці перевірки не знайшли слідів активаторів, шкідливого ПЗ чи майнерів (вони не замінюють повної антивірусної перевірки).') }
 foreach ($x in $SecSorted) { $L.Add(('[{0}] {1} | {2} | {3}' -f $x.Severity.ToUpper(), $x.Category, $x.Item, $x.Detail)) }
+$L.Add(('Перелік перевірок безпеки: {0}' -f $SecRev))   # read back by Get-SecHistory
 $L.Add('')
+if ($CleanSteps.Count) {
+    $L.Add('=== Що робити далі: є ознаки шкідливого ПЗ ===')
+    for ($i = 0; $i -lt $CleanSteps.Count; $i++) { $L.Add(('{0}. {1}' -f ($i + 1), $CleanSteps[$i])) }
+    $L.Add('')
+}
+if ($SecDiff) {
+    $L.Add(('=== Порівняння з попередньою перевіркою ({0}) ===' -f (Format-When $SecDiff.Time)))
+    foreach ($p in @('Зникло', $SecDiff.Gone), @('Повернулося (раніше було, минулого разу ні)', $SecDiff.Back), @('Нове', $SecDiff.New), @('Минула версія програми цього не перевіряла', $SecDiff.Unchecked)) {
+        $L.Add(('{0}: {1}{2}' -f $p[0], @($p[1]).Count, $(if (@($p[1]).Count) { ' - ' + (Format-SecItems $p[1] 15) } else { '' })))
+    }
+    $L.Add(('Без змін: {0}' -f @($SecDiff.Same).Count))
+    $L.Add('')
+}
 if (@($LenovoBios).Count) {
     $L.Add('=== Налаштування BIOS Lenovo щодо живлення й охолодження ===')
     foreach ($x in @($LenovoBios | Where-Object { $_ -match 'Thermal|Power|Perform|Fan|Cool|Speed|Turbo|Boost' })) { $L.Add($x) }
@@ -2293,6 +2671,11 @@ Save-Text 'summary.txt' $L
 
 Write-Host ''
 Write-Host '================ ВИСНОВКИ ================' -ForegroundColor Green
+if ($CleanSteps.Count) {
+    Write-Host 'Є ознаки шкідливого ПЗ. Що робити далі:' -ForegroundColor Red
+    for ($i = 0; $i -lt $CleanSteps.Count; $i++) { Write-Host ('{0}. {1}' -f ($i + 1), $CleanSteps[$i]) }
+    Write-Host ''
+}
 foreach ($x in $Flags) { Write-Host $x -ForegroundColor $(if ($x.StartsWith('[!]')) { 'Yellow' } else { 'Gray' }) }
 Write-Host ''
 Write-Host '========= АКТИВАЦІЯ / ШКІДЛИВЕ ПЗ / МАЙНЕРИ =========' -ForegroundColor Green
@@ -2322,6 +2705,7 @@ Write-Status @{
     step     = ''
     zip      = $(if (Test-Path -LiteralPath $Zip) { $Zip } else { '' })
     findings = @($Flags)
+    steps    = @($CleanSteps)
     security = @($SecSorted | Where-Object { $_.Severity -in 'high', 'activator' } | ForEach-Object { '[{0}] {1} | {2} | {3}' -f $_.Severity.ToUpper(), $_.Category, $_.Item, $_.Detail })
 }
 if (-not $NoPause) {

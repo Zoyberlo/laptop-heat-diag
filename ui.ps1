@@ -1122,6 +1122,8 @@ function Show-Findings {
         if ($s.StartsWith('[!]')) { $warn += $s.Substring(3).Trim() } else { $info += ($s -replace '^\[i\]\s*', '') }
     }
     foreach ($o in $high) { Add-Finding 'Загроза' '#C42B1C' '#FDE7E9' $o.Title $o.Detail }
+    $n = 0
+    foreach ($t in @($Status.steps | Where-Object { $_ })) { $n++; Add-Finding ('Крок {0}' -f $n) '#0F548C' '#DEECF9' ([string]$t) '' }
     foreach ($o in $act) { Add-Finding 'Активатор' '#8A5300' '#FFF4CE' $o.Title $o.Detail }
     foreach ($t in $warn) { Add-Finding 'Увага' '#9D3D00' '#FEECDC' $t '' }
     foreach ($t in $info) { Add-Finding 'Довідка' '#5F5F5F' '#F0F0F0' $t '' }
@@ -1153,6 +1155,8 @@ function Get-MailBody {
     foreach ($x in @($Status.findings)) { if ($x) { $lines.Add([string]$x) } }
     $sec = @($Status.security | Where-Object { $_ })
     if ($sec.Count) { $lines.Add(''); $lines.Add('Активатори, шкідливе ПЗ, майнери:'); foreach ($x in $sec) { $lines.Add([string]$x) } }
+    $steps = @($Status.steps | Where-Object { $_ })
+    if ($steps.Count) { $lines.Add(''); $lines.Add('Що робити далі:'); for ($i = 0; $i -lt $steps.Count; $i++) { $lines.Add(('{0}. {1}' -f ($i + 1), $steps[$i])) } }
     $lines -join "`r`n"
 }
 

@@ -259,6 +259,14 @@ if ($Missing.Count) { Write-Log ('counters not available: ' + ($Missing -join ',
 # zeros or dashes as if they were measured.
 $CounterLog = New-Object Collections.Generic.List[object]
 if ($Missing.Count) { $CounterLog.Add(@{ T = Get-Date; Back = $false; Keys = @($Missing) }) }
+# Without the counters of processes the programs are read from the system's own table (HeatDiag.ProcTable).
+$ProcTab = $null
+function Set-ProcTable {
+    $script:ProcTab = $null
+    if ($Missing -notcontains 'ProcCpu') { return }
+    try { $t = New-Object HeatDiag.ProcTable; if ($t.Collect()) { $script:ProcTab = $t; Write-Log 'processes: read from the system table instead of the counters' } } catch { Write-Log ('processes: no system table: ' + $_.Exception.Message) }
+}
+Set-ProcTable
 # Counters missing at the start are tried again every 10 min: right after logon some are not ready yet, and a broken
 # counter registry ("lodctr /R" repairs it) comes back without restarting the monitor.
 function Add-MissingCounters {
@@ -268,6 +276,7 @@ function Add-MissingCounters {
         $null = $Pdh.Collect()
         $CounterLog.Add(@{ T = Get-Date; Back = $true; Keys = $back })
         Write-Log ('counters back: ' + ($back -join ', '))
+        if ($back -contains 'ProcCpu') { Set-ProcTable }
     }
 }
 # What a missing core counter takes away from the report (the energy meter or high-precision zone temperature is
@@ -276,7 +285,7 @@ function Get-MissingCoreText {
     $g = New-Object Collections.Generic.List[string]
     if (@($Missing | Where-Object { $_ -like 'Mem*' }).Count) { $g.Add('памʼять') }
     if (@($Missing | Where-Object { $_ -like 'Disk*' }).Count) { $g.Add('диски') }
-    if (@($Missing | Where-Object { $_ -like 'Proc*' }).Count) { $g.Add('процеси') }
+    if (-not $ProcTab -and @($Missing | Where-Object { $_ -like 'Proc*' }).Count) { $g.Add('процеси') }
     if (@($Missing | Where-Object { $_ -like 'CpuTime' -or $_ -like 'CpuPerf' }).Count) { $g.Add('процесор') }
     $g -join ', '
 }
@@ -286,7 +295,11 @@ $GpuOk = $PdhGpu.Add('\GPU Engine(*)\Utilization Percentage')
 $null = $Pdh.Collect()
 if ($GpuOk) { $null = $PdhGpu.Collect() }
 
-function Read-Series([string]$Key) { if ($C.Contains($Key)) { return $Pdh.Read($C[$Key]) }; $null }
+function Read-Series([string]$Key) {
+    if ($ProcTab -and $Key -like 'Proc*') { return $ProcTab.Read($Key) }
+    if ($C.Contains($Key)) { return $Pdh.Read($C[$Key]) }
+    $null
+}
 function Read-Total([string]$Key) {
     $s = Read-Series $Key
     if ($s -and $s.Values.Length -and -not [double]::IsNaN($s.Values[0])) { return $s.Values[0] }
@@ -420,8 +433,102 @@ $MinerPorts = 3333, 3334, 3335, 3336, 4444, 5555, 6666, 7777, 8888, 9999, 10128,
 $SeenNames = @{}
 $SeenPool = @{}
 
+# A trojan miner stops as soon as Task Manager opens and goes on after it is closed, so the owner sees a quiet laptop.
+# Compared here: the minute before a process viewer opened, the time it was open and the three minutes after it closed.
+$Viewers = @{ Taskmgr = 1; procexp = 1; procexp64 = 1; ProcessHacker = 1; SystemInformer = 1; perfmon = 1; AnVir = 1 }
+function New-HideWatch { @{ Phase = ''; Prev = New-Object Collections.Generic.List[object]; Open = New-Object Collections.Generic.List[object]; After = New-Object Collections.Generic.List[object]; Cand = $null; At = $null; End = $null; Fast = $false } }
+# The load of one program in one sample, in percent: of the CPU, or of the graphics card (only its busiest program is known).
+function Get-HideShare($X, [string]$Kind, [string]$Name) {
+    if ($Kind -eq 'CPU') { return [double]$X.Procs[$Name] }
+    if ($X.GpuApp -eq $Name) { [double]$X.Gpu } else { 0.0 }
+}
+function Get-HideMean($List, [string]$Kind, [string]$Name) { [double](@($List | ForEach-Object { Get-HideShare $_ $Kind $Name }) | Measure-Object -Average).Average }
+# The program whose load fell when the viewer opened, or nothing. The one in front before that does not count: games and
+# players slow down by themselves when another window covers them.
+function Get-HideCandidate($H) {
+    if ($H.Open.Count -lt 2) { return }
+    $front = @($H.Prev | ForEach-Object { $_.App }) + 'MsMpEng'
+    $best = $null
+    $names = @(foreach ($n in @($H.Prev | ForEach-Object { $_.Procs.Keys } | Select-Object -Unique)) { , @('CPU', $n) }) + @(foreach ($n in @($H.Prev | ForEach-Object { $_.GpuApp } | Where-Object { $_ } | Select-Object -Unique)) { , @('GPU', $n) })
+    foreach ($p in $names) {
+        if ($front -contains $p[1]) { continue }
+        $b = Get-HideMean $H.Prev $p[0] $p[1]
+        if ($b -lt 20) { continue }
+        $o = Get-HideMean $H.Open $p[0] $p[1]
+        if ($o -le 0.3 * $b -and ($null -eq $best -or $b - $o -gt $best.Before - $best.Open)) { $best = @{ Kind = $p[0]; Name = $p[1]; Before = $b; Open = $o } }
+    }
+    $best
+}
+# $X: Time, Gpu and GpuApp (the busiest program there), App (in front), Idle (s), Procs (name -> % of the CPU),
+# Open (a viewer is running). Returns an episode (Start, Seconds, What) when a hiding program was seen.
+function Step-HideWatch($H, $X) {
+    $done = $false
+    switch ($H.Phase) {
+        '' {
+            if (-not $X.Open) {
+                # after minutes without the user Windows does its own work and drops it when they come back: not counted
+                if ($X.Idle -ge 180) { $H.Prev.Clear() } else { $H.Prev.Add($X); if ($H.Prev.Count -gt 6) { $H.Prev.RemoveAt(0) } }
+                return
+            }
+            # this first sample is half before and half after: left out
+            if ($H.Prev.Count -ge 3) { $H.Phase = 'open'; $H.At = $X.Time; $H.Open.Clear(); $H.After.Clear(); $H.Cand = $null; $H.Fast = [double]$H.Prev[$H.Prev.Count - 1].Gpu -ge 20 }
+            else { $H.Phase = 'skip' }
+        }
+        'skip' { if (-not $X.Open) { $H.Phase = ''; $H.Prev.Clear() } }
+        'open' {
+            if ($X.Open) { if ($H.Open.Count -lt 12) { $H.Open.Add($X) } else { $H.Fast = $false } }
+            else {
+                $H.End = $X.Time; $H.Cand = Get-HideCandidate $H
+                if ($H.Cand) { $H.Phase = 'after'; $H.Fast = $H.Cand.Kind -eq 'GPU' } else { $done = $true }
+            }
+        }
+        'after' {
+            if ($X.Open) { $done = $true } else {
+                $H.After.Add($X)
+                $n = $H.After.Count
+                # half a minute at its former load, or three minutes without it
+                $done = $n -ge 18 -or ($n -ge 3 -and (Get-HideMean $H.After.GetRange($n - 3, 3) $H.Cand.Kind $H.Cand.Name) -ge 0.7 * $H.Cand.Before)
+            }
+        }
+    }
+    if (-not $done) { return }
+    $res = $null
+    if ($H.Cand) {
+        $c = $H.Cand; $back = $null
+        for ($i = 0; $i + 3 -le $H.After.Count; $i++) { $m3 = Get-HideMean $H.After.GetRange($i, 3) $c.Kind $c.Name; if ($null -eq $back -or $m3 -gt $back) { $back = $m3 } }
+        $res = [pscustomobject]@{ Start = $H.At; Seconds = ($H.End - $H.At).TotalSeconds; What = ('{0}: {1} {2}->{3}->{4}' -f $c.Name, $c.Kind, [math]::Round($c.Before), [math]::Round($c.Open), $(if ($null -ne $back) { [math]::Round($back) } else { '-' })) }
+    }
+    $H.Phase = if ($X.Open) { 'skip' } else { '' }
+    $H.Prev.Clear(); $H.Open.Clear(); $H.After.Clear(); $H.Cand = $null; $H.Fast = $false
+    if ($res) { $res }
+}
+# What the report says about it. $Eps: 'hide' episodes of the last week; $From: start of the report's own period.
+# One time may be a coincidence (a program finished its work just then); a load that also comes back twice is not.
+function Get-HideSection($Eps, [datetime]$From) {
+    $res = @{ Flags = @(); Suspect = $false }
+    $list = @(foreach ($e in @($Eps)) {
+            if ($e -and [string]$e.Process -match '^(.+): (CPU|GPU) (\d+)->(\d+)->(\d+|-)$') {
+                [pscustomobject]@{ Name = $Matches[1]; Kind = $(if ($Matches[2] -eq 'CPU') { 'процесора' } else { 'відеоядра' }); Before = [int]$Matches[3]; Open = [int]$Matches[4]; After = $Matches[5]; Back = ($Matches[5] -ne '-' -and [int]$Matches[5] -ge 0.6 * [int]$Matches[3]); Time = ConvertTo-Time ([string]$e.Start) }
+            }
+        })
+    foreach ($g in @($list | Group-Object Name)) {
+        if (-not @($g.Group | Where-Object { $_.Time -ge $From }).Count) { continue }
+        $back = @($g.Group | Where-Object { $_.Back })
+        $x = if ($back.Count) { $back[-1] } else { $g.Group[-1] }
+        $what = 'навантаження {0} від «{1}» впало з {2}% до {3}%, щойно відкрили Диспетчер завдань{4}' -f $x.Kind, $g.Name, $x.Before, $x.Open, $(if ($x.Back) { ', і повернулося до {0}%, коли його закрили' -f $x.After } else { '' })
+        if ($back.Count -ge 2) {
+            $res.Suspect = $true
+            $res.Flags += 'Схоже на майнер, який ховається: {0}. За тиждень так було {1} {2}. Запустіть разову перевірку (вкладка «Разова перевірка»): вона покаже, що це за програма і що робити далі.' -f $what, $back.Count, (Get-Plural $back.Count 'раз' 'рази' 'разів')
+        } elseif ($back.Count -or $g.Count -ge 2) {
+            $res.Flags += 'Варто перевірити: {0}. Це може бути збіг. Коли ноутбук знову зашумить, відкрийте Диспетчер завдань на хвилину, закрийте й подивіться завтрашній звіт.' -f $what
+        }
+    }
+    $res
+}
+
 function Get-Sample {
     $null = $Pdh.Collect()
+    if ($ProcTab) { $null = $ProcTab.Collect() }
     $m = [ordered]@{}
     $m.CpuPct = Read-Total 'CpuTime'
     $m.PerfPct = Read-Total 'CpuPerf'
@@ -482,6 +589,7 @@ function Get-Sample {
     # Processes: % of the whole CPU, several instances of one program added up.
     $procs = @{}
     $memBy = @{}
+    $m.Viewer = $false
     $cpu = Read-Series 'ProcCpu'
     $io = Read-Series 'ProcIo'
     $wr = Read-Series 'ProcWr'
@@ -503,6 +611,7 @@ function Get-Sample {
             if ($i -lt $nWr -and $wr.Names[$i] -eq $n -and -not [double]::IsNaN($wr.Values[$i])) { $w = $wr.Values[$i] }
             $name = $n -replace '#\d+$', ''
             if ($i -lt $nMem -and $mem.Names[$i] -eq $n -and -not [double]::IsNaN($mem.Values[$i])) { $memBy[$name] = [double]$memBy[$name] + $mem.Values[$i] / 1MB }
+            if ($Viewers.ContainsKey($name)) { $m.Viewer = $true }
             if (-not $SeenNames.ContainsKey($name)) {
                 $SeenNames[$name] = 1
                 if ($name -match $MinerRx) { Add-Episode (Get-Date) 0 'suspect' $name }
@@ -1404,8 +1513,11 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             $tags.Add('навантаження в простої')
         } else { $oks.Add(('У простої процесор відпочивав ({0}% у середньому).' -f (F $idleAvg))) }
     }
+    $hideSec = Get-HideSection @(Import-Period 'episodes' $To.AddDays(-7) $To 'Start' | ForEach-Object { $_ } | Where-Object { $_.Kind -eq 'hide' }) $From
+    foreach ($x in $hideSec.Flags) { $flags.Add($x) }
+    if ($hideSec.Suspect -and -not ($suspects.Count -or $pools.Count)) { $tags.Insert(0, 'ПІДОЗРА НА МАЙНЕР') }
     if ($suspects.Count -or $pools.Count) {
-        $flags.Add(('Підозра на майнер: {0}' -f ((@($suspects) + @($pools) | Sort-Object -Unique) -join '; ')))
+        $flags.Add(('Підозра на майнер: {0}. Запустіть разову перевірку (вкладка «Разова перевірка»): вона шукає сліди троянів і підкаже, що робити.' -f ((@($suspects) + @($pools) | Sort-Object -Unique) -join '; ')))
         $tags.Insert(0, 'ПІДОЗРА НА МАЙНЕР')
     }
     # ---- program updates (update.ps1): the monitor's own and the elevated sensor logger's
@@ -1669,7 +1781,9 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     }
     $L.Add('')
     # counters Windows did not give: their data is not in this report (no zeros put in its place)
-    if ($Missing.Count) { $L.Add(('Недоступні лічильники Windows, їхніх даних у звіті немає: {0}.' -f (@($Missing | ForEach-Object { $CAll[$_] }) -join ', '))) }
+    $noData = @($Missing | Where-Object { -not ($ProcTab -and $_ -like 'Proc*') })
+    if ($noData.Count) { $L.Add(('Недоступні лічильники Windows, їхніх даних у звіті немає: {0}.' -f (@($noData | ForEach-Object { $CAll[$_] }) -join ', '))) }
+    if ($ProcTab) { $L.Add('Лічильники процесів Windows не працюють, тому дані про програми взято напряму із системної таблиці процесів.') }
     foreach ($ev in @($CounterLog | Where-Object { $_.Back -and $_.T -ge $From -and $_.T -lt $To })) { $L.Add(('Лічильники знову працюють з {0}: {1}.' -f $ev.T.ToString('dd.MM HH:mm', $Inv), (@($ev.Keys | ForEach-Object { $CAll[$_] }) -join ', '))) }
     $L.Add(('Монітор: інтервал {0} с, звіт {1}. Сирі дані в архіві: samples (показники), procs (процеси), episodes (зависання, сон), disk (стан дисків щогодини){2}.' -f $Interval, $(switch ($Reason) { 'manual' { 'на запит' } 'test' { 'тестовий' } default { 'щоденний' } }), ($(if ($sens.Count) { ', sensors (датчики LibreHardwareMonitor) і sensors-inventory (усі датчики, які він бачить)' } else { '' }) + $(if ($oneoff.Count) { ', oneoff (етапи разової перевірки)' } else { '' }) + $(if (Test-Path -LiteralPath $DataReadme) { '; що означає кожен файл і стовпець, пояснює README.md' } else { '' }))))
 
@@ -2394,6 +2508,7 @@ $LastCrashCheck = -1e9
 $LastWhea = -1e9
 $LastSpace = -1e9
 $Space = $null
+$HideWatch = New-HideWatch
 $LastDiskLog = -1e9
 # Updates: first check 3 min after the start, then every updateHours. Not in the test modes.
 $UpdOn = $HdLoaded -and -not $NoUpdate -and $RunMinutes -le 0 -and $ReportEveryMinutes -le 0
@@ -2419,7 +2534,7 @@ try {
         $LastLoop = $now
         try {
             if ($Missing.Count -and $el - $LastCtrRetry -ge 600) { $LastCtrRetry = $el; Add-MissingCounters }
-            if ($el - $Slow.At -ge 60) {
+            if ($el - $Slow.At -ge 60 -or $HideWatch.Fast) {
                 $Slow.Ssd = Get-SsdTemp
                 $Slow.Gpu = Get-GpuInfo
                 $Slow.Mode = [HeatDiag.Native]::PowerMode()
@@ -2452,6 +2567,14 @@ try {
             Add-WriteSample $m $now
             $LastSample = $now
             $State.lastSample = $ts
+            # does somebody hide from Task Manager? Not while our own load is running.
+            if ($SelfTest -or ($m.Viewer -and -not $HideWatch.Phase -and (Test-OneOffActive))) { $HideWatch = New-HideWatch; if ($m.Viewer) { $HideWatch.Phase = 'skip' } }
+            else {
+                $shares = @{}
+                foreach ($kv in $m.Procs.GetEnumerator()) { if ($kv.Value.Cpu -ge 0.5 -and -not $Viewers.ContainsKey($kv.Key)) { $shares[$kv.Key] = $kv.Value.Cpu } }
+                $hid = Step-HideWatch $HideWatch ([pscustomobject]@{ Time = $now; Gpu = $Slow.Gpu.Max; GpuApp = ([string]$Slow.Gpu.Top -replace ':\d+$', ''); App = [HeatDiag.Native]::ForegroundApp(); Idle = $idleSec; Procs = $shares; Open = [bool]$m.Viewer })
+                if ($hid) { Add-Episode $hid.Start $hid.Seconds 'hide' $hid.What }
+            }
             if (-not $UpdConfirmed -and $HdLoaded) { $UpdConfirmed = $true; Confirm-HdUpdate $PSScriptRoot $UpdStage }
         } catch {
             Write-Log ('sample failed: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber)

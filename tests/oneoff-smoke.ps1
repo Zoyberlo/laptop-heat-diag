@@ -29,6 +29,17 @@ try {
         $s = [IO.File]::ReadAllText($sum[0].FullName)
         Write-Host '--- summary (start)'; Write-Host ($s.Substring(0, [math]::Min(2000, $s.Length)))
         foreach ($need in 'Smart App Control', 'Windows', 'Хто писав на диск') { if (-not $s.Contains($need)) { $fail += "the summary has no '$need'" } }
+        # the security part: what the checks for trojans say about this machine. A clean GitHub runner must have no threat.
+        $new = 'Заборона запуску', 'Закрита папка', 'Блокування антивіруса', 'Прихована програма', 'Чужий доступ', 'Обмеження Windows', 'Не встановилося', 'Користувачі Windows'
+        $sf = Join-Path $sum[0].DirectoryName 'security_findings.csv'
+        $sec = @(if (Test-Path -LiteralPath $sf) { Import-Csv -LiteralPath $sf })
+        Write-Host '--- security findings of the checks for trojans'
+        if ($env:GITHUB_ACTIONS) {
+            foreach ($x in @($sec | Where-Object { $_.Category -in $new -or $_.Severity -eq 'high' })) { Write-Host ('[{0}] {1} | {2} | {3}' -f $x.Severity, $x.Category, $x.Item, $x.Detail) }
+            if (@($sec | Where-Object { $_.Category -in $new -and $_.Severity -eq 'high' }).Count) { $fail += 'a false alarm on a clean machine' }
+        }
+        if (-not $s.Contains('Перелік перевірок безпеки: ')) { $fail += 'the summary has no number of the list of checks' }
+        foreach ($x in 'Користувачі Windows', 'Група адміністраторів') { if ($s -match ("(?m)^$x" + ': ')) { $fail += "the list of users was not read: $x" } }
         $ps = Join-Path $sum[0].DirectoryName 'processes_summary.csv'
         if ((Test-Path -LiteralPath $ps) -and ([IO.File]::ReadAllLines($ps)[0] -notmatch 'AvgWrMBs')) { $fail += 'processes_summary.csv has no AvgWrMBs' }
     }

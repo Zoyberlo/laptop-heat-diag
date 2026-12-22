@@ -38,6 +38,96 @@ namespace HeatDiag
         public double[] Values = new double[0];
     }
 
+    // Every process from the system's own table, for a laptop whose "Process" performance counters are broken: the same
+    // numbers under the same names (percent of one core, bytes a second, private memory), no administrator rights needed.
+    // Two Collect() calls make one reading. Only 64-bit Windows: the offsets below are of its SYSTEM_PROCESS_INFORMATION.
+    public sealed class ProcTable
+    {
+        [DllImport("ntdll.dll")] private static extern int NtQuerySystemInformation(int cls, IntPtr buf, int len, out int need);
+
+        private sealed class Row { public string Name; public long Pid, Created, Cpu, Read, Write, Mem; }
+        private Dictionary<string, Row> last;
+        private long lastAt;
+        private int size = 1 << 20;
+        private readonly Dictionary<string, Series> now = new Dictionary<string, Series>(StringComparer.OrdinalIgnoreCase);
+
+        private List<Row> Table()
+        {
+            if (IntPtr.Size != 8) return null;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    int need;
+                    int r = NtQuerySystemInformation(5, buf, size, out need);          // SystemProcessInformation
+                    if (r == unchecked((int)0xC0000004)) { size = Math.Max(size * 2, need + (1 << 18)); continue; }
+                    if (r != 0) return null;
+                    List<Row> rows = new List<Row>();
+                    long at = 0;
+                    while (true)
+                    {
+                        IntPtr p = new IntPtr(buf.ToInt64() + at);
+                        Row w = new Row();
+                        w.Mem = Marshal.ReadInt64(p, 8);
+                        w.Created = Marshal.ReadInt64(p, 32);
+                        w.Cpu = Marshal.ReadInt64(p, 40) + Marshal.ReadInt64(p, 48);   // user + kernel, 100 ns
+                        w.Pid = Marshal.ReadInt64(p, 80);
+                        w.Read = Marshal.ReadInt64(p, 232);
+                        w.Write = Marshal.ReadInt64(p, 240);
+                        int chars = Marshal.ReadInt16(p, 56) / 2;
+                        IntPtr name = Marshal.ReadIntPtr(p, 64);
+                        w.Name = name != IntPtr.Zero && chars > 0 ? Marshal.PtrToStringUni(name, chars) : (w.Pid == 0 ? "Idle" : "pid" + w.Pid);
+                        if (w.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) w.Name = w.Name.Substring(0, w.Name.Length - 4);
+                        rows.Add(w);
+                        int next = Marshal.ReadInt32(p, 0);
+                        if (next == 0) break;
+                        at += next;
+                    }
+                    return rows;
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            return null;
+        }
+
+        public bool Collect()
+        {
+            List<Row> rows = Table();
+            long at = System.Diagnostics.Stopwatch.GetTimestamp();
+            now.Clear();
+            if (rows == null) { last = null; return false; }
+            double sec = last == null ? 0 : (at - lastAt) / (double)System.Diagnostics.Stopwatch.Frequency;
+            int n = rows.Count;
+            string[] names = new string[n];
+            double[] cpu = new double[n], io = new double[n], wr = new double[n], mem = new double[n], id = new double[n];
+            Dictionary<string, Row> cur = new Dictionary<string, Row>();
+            for (int i = 0; i < n; i++)
+            {
+                Row w = rows[i], o;
+                string key = w.Pid + "/" + w.Created;                                  // process numbers are used again
+                names[i] = w.Name; mem[i] = w.Mem; id[i] = w.Pid;
+                cpu[i] = io[i] = wr[i] = double.NaN;
+                if (sec > 0)
+                {
+                    if (!last.TryGetValue(key, out o)) o = new Row();                  // started since the last reading
+                    cpu[i] = Math.Max(0, (w.Cpu - o.Cpu) / 1e5 / sec);
+                    wr[i] = Math.Max(0, (w.Write - o.Write) / sec);
+                    io[i] = wr[i] + Math.Max(0, (w.Read - o.Read) / sec);
+                }
+                cur[key] = w;
+            }
+            last = cur; lastAt = at;
+            Put("ProcCpu", names, cpu); Put("ProcIo", names, io); Put("ProcWr", names, wr); Put("ProcMem", names, mem); Put("ProcId", names, id);
+            return true;
+        }
+
+        private void Put(string key, string[] names, double[] values) { Series s = new Series(); s.Names = names; s.Values = values; now[key] = s; }
+
+        // The same keys as the monitor's counters: ProcCpu, ProcIo, ProcWr, ProcMem, ProcId
+        public Series Read(string key) { Series s; return now.TryGetValue(key, out s) ? s : new Series(); }
+    }
+
     public sealed class PdhSampler : IDisposable
     {
         [StructLayout(LayoutKind.Sequential)]

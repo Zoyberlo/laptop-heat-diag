@@ -53,6 +53,10 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\laptops.tests.ps1
 
+      - name: Signs of trojans (blocked antiviruses, hidden programs, somebody else's access, before and after)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\security.tests.ps1
+
       - name: Urgent letters end to end (fake sensor file, nothing sent)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\alerts-e2e.ps1
