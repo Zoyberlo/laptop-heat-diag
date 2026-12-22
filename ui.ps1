@@ -513,6 +513,13 @@ $XamlText = @'
       <Border Background="#EFF6FC" BorderBrush="#CFE4F7" BorderThickness="1" CornerRadius="8" Padding="16,10" Margin="0,12,0,0">
         <TextBlock TextWrapping="Wrap" FontSize="13">Підʼєднайте зарядку й не закривайте кришку. Програма попросить права адміністратора: без них частина перевірок не працюватиме.</TextBlock>
       </Border>
+      <Border x:Name="NoSensorBox" Visibility="Collapsed" Background="#FFF4CE" BorderBrush="#F2DC9B" BorderThickness="1" CornerRadius="8" Padding="16,8" Margin="0,10,0,0">
+        <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock TextWrapping="Wrap" FontSize="13" VerticalAlignment="Center" Margin="0,0,12,0">Датчики не встановлено: справжньої температури процесора перевірка не побачить. Краще встановити їх до початку.</TextBlock>
+          <Button x:Name="NoSensorBtn" Grid.Column="1" Style="{StaticResource Secondary}" VerticalAlignment="Center" Content="До датчиків"/>
+        </Grid>
+      </Border>
       <Border x:Name="NoAdminBox" Visibility="Collapsed" Background="#FFF4CE" BorderBrush="#F2DC9B" BorderThickness="1" CornerRadius="8" Padding="16,11" Margin="0,10,0,0">
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -562,8 +569,9 @@ $XamlText = @'
             <Border Style="{StaticResource Tile}"><StackPanel><TextBlock x:Name="T9L" Style="{StaticResource TileLabel}" Text="Температура (ACPI)"/><TextBlock x:Name="T9V" Style="{StaticResource TileValue}" Text="—"/></StackPanel></Border>
             <Border x:Name="T10B" Style="{StaticResource Tile}" Visibility="Collapsed"><StackPanel><TextBlock x:Name="T10L" Style="{StaticResource TileLabel}" Text="Вентилятор"/><TextBlock x:Name="T10V" Style="{StaticResource TileValue}" Text="—"/></StackPanel></Border>
           </UniformGrid>
+          <TextBlock x:Name="TempHint" Style="{StaticResource Hint}" FontSize="12" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" Visibility="Collapsed"/>
           <TextBlock x:Name="StepText" FontSize="12" Foreground="#8A8A8A" TextTrimming="CharacterEllipsis" Margin="0,6,0,0"/>
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
             <Button x:Name="SkipBtn" Style="{StaticResource Secondary}" Content="Завершити фазу"/>
             <Button x:Name="StopBtn" Style="{StaticResource Secondary}" Content="Зупинити" Margin="8,0,0,0"/>
           </StackPanel>
@@ -868,6 +876,7 @@ function Update-Tabs {
     $ui.DoneView.Visibility = $(if (-not $mon -and $script:CheckView -eq 'done') { 'Visible' } else { 'Collapsed' })
     $ui.MonView.Visibility = $(if ($mon) { 'Visible' } else { 'Collapsed' })
     $ui.Pill.Visibility = $(if ($mon) { 'Hidden' } else { 'Visible' })
+    if (-not $mon -and $script:CheckView -eq 'setup') { $ui.NoSensorBox.Visibility = $(if (Test-SensorDriver) { 'Collapsed' } else { 'Visible' }) }
     # Switch the tab at once; the status (task lookup, state file) fills in right after the frame is drawn.
     if ($mon) { [void]$win.Dispatcher.BeginInvoke([Action] { Update-MonInstalled; Update-MonView; Update-MonChecks }, [Windows.Threading.DispatcherPriority]::Background); $monTimer.Start() }
 }
@@ -968,6 +977,31 @@ function Get-Num($V) {
 }
 function Format-Clock([double]$Sec) { '{0}:{1:00}' -f [math]::Floor($Sec / 60), [math]::Floor($Sec % 60) }
 
+# The check reads the CPU sensor only when the PawnIO driver was there at its start, and only with admin rights.
+function Test-SensorDriver { Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO' }
+$TempSeen = ''            # what this run has shown so far: 'cpu' (real sensor), 'zone' (ACPI) or nothing
+$RunDriver = $false
+$RunElevated = $false
+# Why there is no real CPU temperature and what to press. Line: under the tiles, one line only (a second one would push
+# the buttons out of the window). Full: the whole explanation, on hover.
+function Get-TempHint([string]$Seen, [bool]$Driver, [bool]$Elevated) {
+    if ($Seen -eq 'cpu') { return $null }
+    $zone = $Seen -eq 'zone'
+    $what = if ($zone) { 'ACPI — це температура від материнської плати, а не датчик процесора. На багатьох ноутбуках вона несправжня.' }
+        else { 'Windows на цьому компʼютері не віддає температуру. Це не поломка, решта перевірки працює.' }
+    if (-not $Driver) {
+        $line = if ($zone) { 'Це плата, не процесор. Точніше: «Фоновий моніторинг» → «Встановити»' } else { 'Щоб її бачити: «Фоновий моніторинг» → «Підготовка» → «Встановити»' }
+        $do = 'Щоб бачити температуру процесора: «Фоновий моніторинг» → «Підготовка» → «Встановити», потім почніть перевірку знову.'
+    } elseif (-not $Elevated) {
+        $line = 'Датчики читаються лише з правами адміністратора: почніть знову'
+        $do = 'Датчики встановлено, але без прав адміністратора вони не читаються: почніть перевірку знову й погодьтеся на запит Windows.'
+    } else {
+        $line = 'Датчик не відповів: див. «Фоновий моніторинг» → «Підготовка»'
+        $do = 'Датчики встановлено, але процесор температури не віддав: подивіться рядок про температуру у «Фоновий моніторинг» → «Підготовка».'
+    }
+    @{ Line = $line; Full = $what + "`r`n" + $do }
+}
+
 function Update-View($St) {
     $stage = [string]$St.stage
     if (-not $stage) { return }
@@ -1000,8 +1034,17 @@ function Update-View($St) {
     $ui.T8L.Text = $(if ($null -ne $gDC) { 'Дискретне · {0} °C' -f [math]::Round($gDC) } else { 'Дискретне відео' })
     # Real CPU temperature from LibreHardwareMonitor when the PawnIO driver is there, else the ACPI zone.
     $cpuC = Get-Num $lv.cpuC; $fan = Get-Num $lv.fan
-    if ($null -ne $cpuC) { $ui.T9L.Text = 'Процесор (датчик)'; $ui.T9V.Text = '{0} °C' -f [math]::Round($cpuC) }
-    else { $ui.T9L.Text = 'Температура (ACPI)'; $ui.T9V.Text = $(if ($zone) { '{0} °C' -f [math]::Round($zone) } else { '—' }) }
+    # Without either the tile says so in words, and a line under the tiles tells what to press. One missed reading of a
+    # sensor that did answer in this run is only a dash.
+    if ($null -ne $cpuC) { $script:TempSeen = 'cpu' } elseif ($zone -and $script:TempSeen -ne 'cpu') { $script:TempSeen = 'zone' }
+    $sampled = [bool]($lv -and $lv.PSObject.Properties['cpu'])
+    if ($script:TempSeen -eq 'cpu') { $ui.T9L.Text = 'Процесор (датчик)'; $ui.T9V.Text = $(if ($null -ne $cpuC) { '{0} °C' -f [math]::Round($cpuC) } else { '—' }) }
+    elseif ($script:TempSeen -eq 'zone') { $ui.T9L.Text = 'Температура (ACPI)'; $ui.T9V.Text = $(if ($zone) { '{0} °C' -f [math]::Round($zone) } else { '—' }) }
+    else { $ui.T9L.Text = 'Температура CPU'; $ui.T9V.Text = $(if (-not $sampled) { '—' } elseif ($script:RunDriver) { 'немає даних' } else { 'немає датчика' }) }
+    $ui.T9V.FontSize = $(if ($sampled -and -not $script:TempSeen) { 15 } else { 20 })   # words have to fit into the tile
+    $hint = $(if ($sampled) { Get-TempHint $script:TempSeen $script:RunDriver $script:RunElevated } else { $null })
+    if ($hint) { $ui.TempHint.Text = $hint.Line; $ui.TempHint.ToolTip = $hint.Full; $ui.T9V.ToolTip = $hint.Full; $ui.TempHint.Visibility = 'Visible' }
+    else { $ui.TempHint.Text = ''; $ui.T9V.ToolTip = $null; $ui.TempHint.Visibility = 'Collapsed' }
     # Fan (ThinkPad): in the "discrete GPU" tile when there is no discrete GPU (T14s AMD), else in a tile of its own.
     if ($null -ne $fan) {
         $fanText = $(if ($fan -eq 0) { 'стоїть' } else { '{0} об/хв' -f [math]::Round($fan) })
@@ -1803,6 +1846,7 @@ function Start-Run([bool]$Elevate) {
     }
     $script:Running = $true
     $script:StartedAt = Get-Date
+    $script:TempSeen = ''; $script:RunDriver = Test-SensorDriver; $script:RunElevated = $Elevate
     Build-Stages
     Set-Pill 'Триває перевірка' '#0067C0' '#E5F1FB'
     Update-View ([pscustomobject]@{ stage = 'snapshot'; phaseSec = 0; phaseTotal = 0; step = 'Запуск…'; live = $null })
@@ -1812,6 +1856,11 @@ function Start-Run([bool]$Elevate) {
 
 $ui.StartBtn.Add_Click({ Start-Run $true })
 $ui.NoAdminBtn.Add_Click({ $ui.NoAdminBox.Visibility = 'Collapsed'; Start-Run $false })
+# To the sensors row of the checklist: what gets installed is explained there, next to its button.
+$ui.NoSensorBtn.Add_Click({
+    $ui.TabMon.IsChecked = $true
+    [void]$win.Dispatcher.BeginInvoke([Action] { $ui.ChkHwText.BringIntoView() }, [Windows.Threading.DispatcherPriority]::ApplicationIdle)
+})
 $ui.SkipBtn.Add_Click({
     if ($script:Running) {
         New-Item -ItemType File -Path ($StatusPath + '.skip') -Force | Out-Null
