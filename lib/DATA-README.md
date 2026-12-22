@@ -297,7 +297,7 @@
 | `processes_at_start.csv`, `network_connections.csv`, `hosts.txt` | процеси на старті, мережеві зʼєднання, файл hosts |
 | `defender_detections.csv`, `defender_exclusions.csv` | знахідки й виключення Defender |
 | `thermal_zones.csv`, `displays.csv`, `pagefile.csv`, `lenovo_bios_settings.txt`, `hp_bios_settings.txt` | термозони, екрани, файл підкачки, налаштування BIOS Lenovo чи HP |
-| `laptop_sensors.txt` | датчики: що бачить бібліотека і що на запит про вентилятор відповів сам ноутбук |
+| `laptop_sensors.txt` | датчики: що бачить бібліотека і що на запит про вентилятор відповів сам ноутбук (також коли не відповів нічого); номер плати, версія BIOS, на Lenovo режим Fn+Q (1 тихий, 2 збалансований, 3 продуктивність, 224 екстремальний, 255 власний), на Asus версія драйвера |
 | `console.log` | усе, що програма виводила під час перевірки |
 
 Стовпці `samples.csv` разової перевірки:

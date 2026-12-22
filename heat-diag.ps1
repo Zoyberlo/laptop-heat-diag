@@ -368,6 +368,7 @@ if ($SmartExe -and (Test-Path -LiteralPath $SmartExe)) {
                 Reallocated     = $attr[5]
                 Pending         = $attr[197]
                 Uncorrectable   = $attr[198]
+                ReadFailures    = $attr[187]
                 CrcErrors       = $attr[199]
                 Messages        = (@($o.smartctl.messages) | Where-Object { $_ } | ForEach-Object { $_.string }) -join ' | '
             })
@@ -1109,16 +1110,18 @@ try {
 # Real CPU temperature and the fan through LibreHardwareMonitor, only if the PawnIO driver is already installed (the
 # monitor tab installs it). This check never installs drivers itself. Without the driver the maker's own interface
 # is still asked: with admin rights many Legion, HP, Asus and Acer laptops give the fan speed and a CPU temperature.
-$Lhm = $null; $LhmFull = $false
+$Lhm = $null; $LhmFull = $false; $Maker = $null   # $Maker: what the laptop itself answered, also when that is nothing
 $LhmDir = Join-Path $PSScriptRoot 'tools\lhm'
 if ((Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') -and (Test-Path -LiteralPath (Join-Path $LhmDir 'LibreHardwareMonitorLib.dll')) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'lhm.ps1'))) {
     try { . (Join-Path $PSScriptRoot 'lhm.ps1'); $Lhm = Initialize-Lhm $LhmDir; $LhmFull = $true }
     catch { $Notes.Add('LibreHardwareMonitor не запустився: ' + $_.Exception.Message) }
 }
 if (-not $Lhm -and $NativeOk -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'lhm.ps1'))) {
-    try { . (Join-Path $PSScriptRoot 'lhm.ps1'); $Lhm = Initialize-MakerOnly } catch { }
-}
-if ($Lhm -and $Lhm.Maker) { try { Save-Text 'laptop_sensors.txt' (Get-LhmInventory $Lhm) } catch { } }
+    try {
+        . (Join-Path $PSScriptRoot 'lhm.ps1'); $only = Initialize-MakerOnly
+        if ($only) { $Maker = $only.Maker; Save-Text 'laptop_sensors.txt' (Get-LhmInventory $only); if ($Maker.Sources.Count) { $Lhm = $only } }
+    } catch { }
+} elseif ($Lhm -and $Lhm.Maker) { $Maker = $Lhm.Maker; try { Save-Text 'laptop_sensors.txt' (Get-LhmInventory $Lhm) } catch { } }
 $GpuKinds = @{ integrated = $false; discrete = $false }
 $GpuList = @()
 if ($NativeOk) {
@@ -2014,7 +2017,7 @@ foreach ($s in $Smart) {
     if ($s.Media -eq 'HDD' -and $s.TempC -ge $HddHotC) { Flag ('{0}: {1} °C. Жорсткі диски розраховані на температуру до {2} °C: від перегріву вони псуються.' -f $nm, $s.TempC, $HddHotC) }
     if ($s.WarnTempMin -ge 10) { Flag ('{0} за весь час провів {1} хв понад робочу межу температури ({2} °C): він перегрівається й сам себе гальмує, а це схоже на зависання.' -f $nm, $s.WarnTempMin, $s.TempWarnC) }
     elseif ($s.WarnTempMin -gt 0) { Info ('{0} за весь час провів {1} хв понад робочу межу температури.' -f $nm, $s.WarnTempMin) }
-    if ($s.Reallocated -gt 0 -or $s.Pending -gt 0 -or $s.Uncorrectable -gt 0) { Flag ('{0}: перепризначених секторів {1}, нестабільних {2}, невиправних {3}.' -f $nm, $s.Reallocated, $s.Pending, $s.Uncorrectable) }
+    if ($s.Reallocated -gt 0 -or $s.Pending -gt 0 -or $s.Uncorrectable -gt 0 -or $s.ReadFailures -gt 0) { Flag ('{0}: перепризначених секторів {1}, нестабільних {2}, невиправних {3}, невдалих читань {4}. Диски з такими помилками відмовляють значно частіше: скопіюйте важливі файли на інший диск чи в хмару.' -f $nm, [double]$s.Reallocated, [double]$s.Pending, [double]$s.Uncorrectable, [double]$s.ReadFailures) }
     if ($s.CrcErrors -gt 0) { Info ('{0}: помилок CRC інтерфейсу {1} (кабель чи розʼєм).' -f $nm, $s.CrcErrors) }
 }
 $sSsd = Get-ColStat $AllRows 'SsdC'
@@ -2192,8 +2195,10 @@ $L.Add(('Темп. зони ACPI  : максимум {0} °C  мінімум {1}
 if ($sCpuC) { $L.Add(('Датчик процесора : максимум {0} °C  у середньому {1} °C; {3} °C і вище в {2} замірах ({4})' -f (S $sCpuC Max 1), (S $sCpuC Avg 1), $nHot95, $Lim.Hot, $(if ($LhmFull) { 'LibreHardwareMonitor' } else { 'за даними прошивки ноутбука' }))) }
 elseif ($LhmFull) { $L.Add($(if ($IsAdmin) { 'Датчик процесора : температура не читається (драйвер PawnIO не відповідає?)' } else { 'Датчик процесора : температура не читається: без прав адміністратора драйвер PawnIO недоступний' })) }
 else { $L.Add('Датчик процесора : не використано (драйвер PawnIO не встановлено; його ставить вкладка «Фоновий моніторинг»)') }
-if ($sFan) { $L.Add(('Вентилятор       : мінімум {0} об/хв  у середньому {1}  максимум {2}; стояв при 70+ °C у {3} замірах{4}' -f (S $sFan Min), (S $sFan Avg), (S $sFan Max), $nFanStopHot, $(if ($sFan2) { '; другий вентилятор {0}–{1} об/хв' -f (S $sFan2 Min), (S $sFan2 Max) } else { '' }))) }
+if ($sFan) { $L.Add(('Вентилятор       : мінімум {0} об/хв  у середньому {1}  максимум {2}; стояв при 70+ °C у {3} замірах{4}' -f (S $sFan Min), (S $sFan Avg), (S $sFan Max), $nFanStopHot, $(if ($sFan2 -and $sFan2.Max -gt 0) { '; другий вентилятор {0}–{1} об/хв' -f (S $sFan2 Min), (S $sFan2 Max) } elseif ($sFan2) { '; лічильник другого весь час 0: його немає або він не крутиться' } else { '' }))) }
 elseif ($Lhm -and $Lhm.Maker -and $Lhm.Maker.Silent) { $L.Add('Вентилятор       : лічильник обертів є, але весь час показує 0: або модель їх не повідомляє, або вентилятор справді не крутиться (перевірте на слух)') }
+elseif ($Maker -and $Maker.Key) { $L.Add('Вентилятор       : обертів не видно: ' + $(if ($IsAdmin) { 'ця модель їх не віддає (що вона відповіла, записано в laptop_sensors.txt)' } else { 'без прав адміністратора ноутбук їх не показує' })) }
+if ($Maker -and $null -ne $Maker.Mode) { $L.Add(('Режим (Fn+Q)     : {0}' -f $(switch ($Maker.Mode) { 1 { 'тихий: процесор навмисно сповільнений, вентилятор тихіший' } 2 { 'збалансований' } 3 { 'продуктивність' } 224 { 'екстремальний' } 255 { 'власний' } default { 'невідомий, код ' + $_ } }))) }
 $L.Add(('DPC/переривання  : у середньому {0}% / {1}%   максимум {2}% / {3}%' -f (S $sDpc Avg 1), (S $sInt Avg 1), (S $sDpc Max 1), (S $sInt Max 1)))
 $L.Add(('Памʼять          : вільно мінімум {0} МБ  у середньому {1} МБ; виділено до {2}%; читань підкачки в середньому {3}/с  максимум {4}/с' -f (S $sMem Min), (S $sMem Avg), (S $sCommit Max), (S $sReads Avg), (S $sReads Max)))
 $L.Add(('Диск             : зайнятий у середньому {0}% (90%+ у {1} замірах); затримка в середньому {2} мс  максимум {3} мс' -f (S $sDisk Avg), $nDiskSat, (S $sLat Avg 1), (S $sLat Max 1)))

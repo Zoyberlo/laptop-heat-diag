@@ -881,6 +881,7 @@ function Get-LaptopHelp($Id) {
 # The year this CPU came out; $null when the name says nothing. A laptop is usually sold in the next 1-2 years.
 function Get-CpuYear([string]$Name) {
     $n = $Name -replace '\((R|TM)\)', ''
+    if ($n -match 'i[57]-8[2356]50U|Ryzen [57] 2[57]00U') { return 2017 }   # the first of their series, out before the others
     if ($n -match 'Ultra \d (\d)\d\d') { return @{ '1' = 2023; '2' = 2024; '3' = 2026 }[$Matches[1]] }
     if ($n -match 'i[3579]-(\d{4,5})') {
         $d = $Matches[1]
@@ -888,27 +889,29 @@ function Get-CpuYear([string]$Name) {
         return @{ 4 = 2013; 5 = 2015; 6 = 2015; 7 = 2016; 8 = 2018; 9 = 2019; 10 = 2019; 11 = 2020; 12 = 2022; 13 = 2023; 14 = 2024 }[$gen]
     }
     if ($n -match 'Core [3579] [12]\d\d[UH]') { return 2024 }
-    if ($n -match '\bN(\d{4})\b') { return $(if ($Matches[1] -match '^(4500|4505|5100|5105|6000|6005)$') { 2021 } elseif ($Matches[1] -match '^[45][01]') { 2019 } else { $null }) }
+    if ($n -match '\bN(\d{4})\b') { return $(if ($Matches[1] -match '^(4500|4505|5100|5105|6000|6005)$') { 2021 } elseif ($Matches[1] -match '^(4000|4100|5000)$') { 2017 } elseif ($Matches[1] -match '^(4020|4120|5030)$') { 2019 } elseif ($Matches[1] -match '^(3350|3450|4200)$') { 2016 } else { $null }) }
     if ($n -match '\bN(\d{2,3})\b') { return 2023 }
     if ($n -match 'Ryzen AI') { return 2024 }
     if ($n -match 'Ryzen \d (?:PRO )?(\d)\d{3}') { return @{ '2' = 2018; '3' = 2019; '4' = 2020; '5' = 2021; '6' = 2022; '7' = 2023; '8' = 2024; '9' = 2025 }[$Matches[1]] }
     if ($n -match 'Ryzen \d (?:PRO )?[12]\d\d\b') { return 2025 }
-    if ($n -match 'Athlon.* 3\d{3}') { return 2019 }
+    if ($n -match 'Athlon.* 3[01]50[UGC]') { return 2020 }
+    if ($n -match 'Athlon.* 300U') { return 2019 }
     $null
 }
 
 # Where this CPU slows itself down. $TjMax: the limit the chip reported to the sensor logger (Intel; LibreHardwareMonitor
-# gives "distance to TjMax"). Without it: Intel 100 °C, Core Ultra H 110 °C (Intel's own pages for the 155H and 255H);
-# AMD 95 °C, as laptop firmware holds the Ryzen 2000-7035 whatever the chip allows, and 100 °C for the 7040/8040/7045,
-# 9000 and AI 300 series (AMD). Hot: the program calls it overheating; an Intel at its limit reads 97-100 °C, so 3 °C
-# under it. Warm: 5 °C lower.
+# gives "distance to TjMax"). Without it: Intel 100 °C, the N series (N4000-N6005, N100, i3-N305) 105 °C, Core Ultra H
+# 110 °C (Intel's own pages for the N4000, N100, 155H and 255H); AMD 95 °C, as laptop firmware holds the Ryzen 2000-7035
+# whatever the chip allows (AMD's pages: 95 °C for some, 105 °C for the 4500U and 5800H), 100 °C for the 7040/8040/7045,
+# 200, 9000 and AI 300 series (AMD), 90 °C for the A4/A6/A9-9000. Hot: the program calls it overheating; a chip at its
+# limit reads a little under it, so 3 °C less. Warm: 5 °C lower.
 function Get-CpuLimits([string]$CpuName, $TjMax = $null) {
     $n = $CpuName -replace '\((R|TM)\)', ''
     if ($n -match 'AMD|Ryzen|Athlon') {
-        $max = if ($n -match 'Ryzen AI|Ryzen \d (?:PRO )?([78]\d4\d|9\d{3})') { 100 } else { 95 }
-        $hot = if ($max -eq 95) { 95 } else { 97 }
+        $max = if ($n -match 'Ryzen AI|Ryzen \d (?:PRO )?([78]\d4\d|9\d{3}|2\d\d\b)') { 100 } elseif ($n -match '\bA\d{1,2}-9\d{3}') { 90 } else { 95 }
+        $hot = if ($max -eq 95) { 95 } else { $max - 3 }
     } else {
-        $max = if ($null -ne $TjMax -and $TjMax -ge 80 -and $TjMax -le 115) { [int]$TjMax } elseif ($n -match 'Ultra \d [12]\d\dH\b') { 110 } else { 100 }
+        $max = if ($null -ne $TjMax -and $TjMax -ge 80 -and $TjMax -le 115) { [int]$TjMax } elseif ($n -match 'Ultra \d [12]\d\dH\b') { 110 } elseif ($n -match '\bN\d{2,4}\b') { 105 } else { 100 }
         $hot = [math]::Min($max - 3, 105)
     }
     [pscustomobject]@{ Max = $max; Hot = $hot; Warm = $hot - 5 }
@@ -918,6 +921,13 @@ function Get-CpuLimits([string]$CpuName, $TjMax = $null) {
 function Get-WindowsKind {
     try { if ([string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop).InstallationType -ne 'Client') { return '' } } catch { return '' }
     if ([Environment]::OSVersion.Version.Build -ge 22000) { '11' } else { '10' }
+}
+
+# Too old a Windows 10 for this program: "conhost --headless", which runs everything here without a window, came with
+# 1809 (build 17763). "" when it is new enough.
+function Get-OldWindowsText([int]$Build) {
+    if ($Build -ge 17763) { return '' }
+    'На цьому ноутбуці дуже стара Windows (збірка {0}). Програмі потрібна Windows 10 версії 1809 або новіша: у старішій вона не може працювати у фоні.' -f $Build + "`r`n`r`n" + 'Оновіть Windows («Параметри» → «Оновлення та захист» → «Центр оновлення Windows») і запустіть програму ще раз.'
 }
 
 # What fits this laptop, in words: age, BIOS, where the drivers are, the built-in test, the quiet modes, Windows 10.

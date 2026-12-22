@@ -9,8 +9,10 @@
 # Fans and temperatures that the laptop's firmware gives to its maker's programs. Only calls that read; nothing here
 # can set a fan, a mode or a BIOS option.
 #   Lenovo Legion, LOQ, IdeaPad Gaming  root\wmi: LENOVO_OTHER_METHOD, LENOVO_FAN_METHOD, LENOVO_GAMEZONE_DATA (LenovoLegionToolkit)
-#   HP ProBook, EliteBook, ZBook        root\HP\InstrumentedBIOS: HPBIOS_BIOSNumericSensor (Linux hp-wmi-sensors)
-#   HP Omen, Victus and others          root\wmi: hpqBIntM, command 0x20008, types 0x11 and 0x2D (Linux hp-wmi, OmenHwCtl)
+#   HP ProBook, EliteBook, ZBook        root\HP\InstrumentedBIOS: HPBIOS_BIOSNumericSensor (Linux hp-wmi-sensors); on some
+#                                       HP_BIOSNumericSensor, the name in HP's own paper (seen on a ZBook Power G9)
+#   HP Omen, Victus and others          root\wmi: hpqBIntM, command 0x20008, types 0x2D (gaming models, their newer BIOS)
+#                                       and 0x11 (older and home models) (Linux hp-wmi, OmenHwCtl)
 #   Asus                                the ATKACPI driver, or root\wmi AsusAtkWmi_WMNB: DSTS (G-Helper, Linux asus-wmi)
 #   Acer                                root\wmi: AcerGamingFunction.GetGamingSysInfo (Linux acer-wmi)
 # Which models answer is known only for some, so every source is tried once at the start and what it said goes into
@@ -20,7 +22,8 @@ function Get-MakerKey([string]$Vendor) {
     ''
 }
 function Get-MakerObject([string]$Class, [string]$Ns = 'root\wmi') { Get-CimInstance -Namespace $Ns -ClassName $Class -OperationTimeoutSec 8 -ErrorAction Stop }
-# One "get" method; numbers go in as the type the class declares. Without -In names the first input / output is used.
+# One "get" method: gives back its one output, whatever the firmware calls it. Numbers go in as the type the class
+# declares, by name (-In) or into the first input (-First).
 function Invoke-MakerMethod($Obj, [string]$Method, $In = @{}, $First = $null) {
     if ($Method -notmatch '^(Get|Fan_Get)|^DSTS$') { throw "$Method is not a reading method" }
     $def = $Obj.CimClass.CimClassMethods | Where-Object { $_.Name -eq $Method } | Select-Object -First 1
@@ -34,8 +37,8 @@ function Invoke-MakerMethod($Obj, [string]$Method, $In = @{}, $First = $null) {
         $vals[$p.Name] = $(switch ([string]$p.CimType) { 'UInt64' { [uint64]$v } 'UInt32' { [uint32]$v } 'SInt64' { [long]$v } 'SInt32' { [int]$v } 'UInt16' { [uint16]$v } 'UInt8' { [byte]$v } default { $v } })
     }
     $r = Invoke-CimMethod -InputObject $Obj -MethodName $Method -Arguments $vals -OperationTimeoutSec 8 -ErrorAction Stop
-    if ($null -eq $First) { return $r }
     $o = $def.Parameters | Where-Object { & $isOut $_ } | Select-Object -First 1
+    if (-not $o) { throw "$Method gives nothing back" }
     $r.($o.Name)
 }
 # HP: one BIOS query (signature "SECU"). Only the two fan speed queries are let through.
@@ -84,32 +87,32 @@ function Read-MakerSource($S, [bool]$Temps) {
     $o = $S.Obj
     switch ($S.Kind) {
         'lenovo-feature' {
-            $r.Fan = (Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x04030001 }).Value
-            $r.Fan2 = Get-MakerMaybe { (Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x04030002 }).Value }
+            $r.Fan = Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x04030001 }
+            $r.Fan2 = Get-MakerMaybe { Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x04030002 } }
             if ($Temps) {
-                $r.T['CPU'] = Get-MakerMaybe { (Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x05040000 }).Value }
-                $r.T['GPU'] = Get-MakerMaybe { (Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x05050000 }).Value }
+                $r.T['CPU'] = Get-MakerMaybe { Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x05040000 } }
+                $r.T['GPU'] = Get-MakerMaybe { Invoke-MakerMethod $o 'GetFeatureValue' @{ IDs = 0x05050000 } }
             }
         }
         'lenovo-fan' {
-            $r.Fan = (Invoke-MakerMethod $o 'Fan_GetCurrentFanSpeed' @{ FanID = 0 }).CurrentFanSpeed
-            $r.Fan2 = Get-MakerMaybe { (Invoke-MakerMethod $o 'Fan_GetCurrentFanSpeed' @{ FanID = 1 }).CurrentFanSpeed }
+            $r.Fan = Invoke-MakerMethod $o 'Fan_GetCurrentFanSpeed' @{ FanID = 0 }
+            $r.Fan2 = Get-MakerMaybe { Invoke-MakerMethod $o 'Fan_GetCurrentFanSpeed' @{ FanID = 1 } }
             if ($Temps) {
-                $r.T['CPU'] = Get-MakerMaybe { (Invoke-MakerMethod $o 'Fan_GetCurrentSensorTemperature' @{ SensorID = 3 }).CurrentSensorTemperature }
-                $r.T['GPU'] = Get-MakerMaybe { (Invoke-MakerMethod $o 'Fan_GetCurrentSensorTemperature' @{ SensorID = 4 }).CurrentSensorTemperature }
+                $r.T['CPU'] = Get-MakerMaybe { Invoke-MakerMethod $o 'Fan_GetCurrentSensorTemperature' @{ SensorID = 3 } }
+                $r.T['GPU'] = Get-MakerMaybe { Invoke-MakerMethod $o 'Fan_GetCurrentSensorTemperature' @{ SensorID = 4 } }
             }
         }
         'lenovo-gamezone' {
-            $r.Fan = (Invoke-MakerMethod $o 'GetFan1Speed').Data
-            $r.Fan2 = Get-MakerMaybe { (Invoke-MakerMethod $o 'GetFan2Speed').Data }
+            $r.Fan = Invoke-MakerMethod $o 'GetFan1Speed'
+            $r.Fan2 = Get-MakerMaybe { Invoke-MakerMethod $o 'GetFan2Speed' }
             if ($Temps) {
-                $r.T['CPU'] = Get-MakerMaybe { (Invoke-MakerMethod $o 'GetCPUTemp').Data }
-                $r.T['GPU'] = Get-MakerMaybe { (Invoke-MakerMethod $o 'GetGPUTemp').Data }
+                $r.T['CPU'] = Get-MakerMaybe { Invoke-MakerMethod $o 'GetCPUTemp' }
+                $r.T['GPU'] = Get-MakerMaybe { Invoke-MakerMethod $o 'GetGPUTemp' }
             }
         }
         'hp-sensors' {
             $fans = @(); $seen = @{}
-            foreach ($x in @(Get-MakerObject 'HPBIOS_BIOSNumericSensor' 'root\HP\InstrumentedBIOS')) {
+            foreach ($x in @(Get-MakerObject $o 'root\HP\InstrumentedBIOS')) {   # $o: the class name
                 $v = ConvertFrom-HpSensor $x
                 if (-not $v) { continue }
                 if ($v.Kind -eq 'fan') { $fans += $v } elseif ($Temps -and -not $seen[$v.Name]) { $seen[$v.Name] = $true; $r.T[$v.Name] = $v.V }
@@ -135,7 +138,7 @@ function Read-MakerSource($S, [bool]$Temps) {
             $r.Fan2 = Get-MakerMaybe { ConvertFrom-AsusFan (& $get 0x00110014) }
         }
         'acer-gaming' {
-            $ask = { param($cmd) (Invoke-MakerMethod $o 'GetGamingSysInfo' @{ gmInput = $cmd }).gmOutput }
+            $ask = { param($cmd) Invoke-MakerMethod $o 'GetGamingSysInfo' @{ gmInput = $cmd } }
             $r.Fan = ConvertFrom-AcerReading (& $ask 0x0201)
             $r.Fan2 = Get-MakerMaybe { ConvertFrom-AcerReading (& $ask 0x0601) }
             if ($Temps) {
@@ -155,16 +158,20 @@ function New-MakerSource([string]$Kind) {
         'hp-bios-11' = 'hpqBIntM'; 'hp-bios-2d' = 'hpqBIntM'; 'asus-wmi' = 'AsusAtkWmi_WMNB'; 'acer-gaming' = 'AcerGamingFunction' }[$Kind]
     $obj = $null
     if ($cls) { $obj = @(Get-MakerObject $cls)[0]; if (-not $obj) { throw "no $cls" } }
+    if ($Kind -eq 'hp-sensors') {
+        foreach ($c in 'HPBIOS_BIOSNumericSensor', 'HP_BIOSNumericSensor') { if (@(Get-MakerMaybe { Get-MakerObject $c 'root\HP\InstrumentedBIOS' } | Where-Object { $_ }).Count) { $obj = $c; break } }
+        if (-not $obj) { throw 'no BIOS sensors (or no admin rights)' }
+    }
     [pscustomobject]@{ Kind = $Kind; Obj = $obj }
 }
 
 # Finds what this laptop answers. $Seen: the source that gave a turning fan in an earlier run (sensors-state.json).
 function Initialize-MakerSensors([string]$Vendor, [string]$Model, [string]$Seen = '') {
     $m = [pscustomobject]@{ Key = (Get-MakerKey $Vendor); Sources = (New-Object Collections.Generic.List[object]); Active = $null; Silent = $false
-        Fails = 0; Slow = 0; EverySec = 0; At = [datetime]::MinValue; TempsAt = [datetime]::MinValue; Notes = (New-Object Collections.Generic.List[string]) }
+        Mode = $null; Fails = 0; Slow = 0; EverySec = 0; At = [datetime]::MinValue; TempsAt = [datetime]::MinValue; Notes = (New-Object Collections.Generic.List[string]) }
     $kinds = @(switch ($m.Key) {
             'lenovo' { 'lenovo-feature', 'lenovo-fan', 'lenovo-gamezone' }
-            'hp' { 'hp-sensors', 'hp-bios-11'; if ($Model -match 'OMEN|Victus|Pavilion Gaming') { 'hp-bios-2d' } }
+            'hp' { 'hp-sensors'; if ($Model -match 'OMEN|Victus|Pavilion Gaming') { 'hp-bios-2d' }; 'hp-bios-11' }   # on six Omens of 2021-2026 0x2D agreed with the controller
             'asus' { 'asus-acpi', 'asus-wmi' }
             'acer' { 'acer-gaming' }
         })
@@ -178,7 +185,20 @@ function Initialize-MakerSensors([string]$Vendor, [string]$Model, [string]$Seen 
             if ($null -ne $v.Fan -or $null -ne $v.Fan2 -or $v.T.Count) { $m.Sources.Add($s); if ($k -eq $Seen) { $m.Active = $s } }
         } catch { $m.Notes.Add(('{0}: {1}' -f $k, $_.Exception.Message.Trim())) }
     }
+    if ($m.Key -eq 'lenovo') {   # the Fn+Q mode: 1 quiet, 2 balanced, 3 performance, 224 extreme, 255 custom (Linux lenovo-wmi-gamezone)
+        $m.Mode = Get-MakerMaybe { [int](Invoke-MakerMethod (@(Get-MakerObject 'LENOVO_GAMEZONE_DATA')[0]) 'GetSmartFanMode') }
+        if ($null -ne $m.Mode) { $m.Notes.Add(('mode (Fn+Q): {0}' -f $m.Mode)) }
+    }
+    if ($m.Key -eq 'asus') { $v = Get-AsusDriverVersion; $m.Notes.Add(('ASUS System Control Interface driver: {0}' -f $(if ($v) { $v } else { 'not found' }))) }
     $m
+}
+# From 3.1.41 on this driver is said to answer only programs running as SYSTEM (G-Helper users); WMI is then the way in.
+function Get-AsusDriverVersion {
+    foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e97d-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if ([string]$p.DriverDesc -match 'ASUS System Control Interface') { return [string]$p.DriverVersion }
+    }
+    ''
 }
 
 # One reading of the maker's interface. A source that has only ever said 0 is not believed: a model without this
@@ -270,13 +290,11 @@ function New-LhmState($Prod, [hashtable]$Set) {
     [pscustomobject]$s
 }
 # Only the maker's interface, without LibreHardwareMonitor and its driver (the one-off check on a laptop where the
-# sensors are not installed). $null when it answers nothing.
+# sensors are not installed). $null on a ThinkPad; Maker.Sources is empty when it answers nothing, Maker.Notes say why.
 function Initialize-MakerOnly {
     $prod = Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
     if (([string]$prod.Vendor -match 'LENOVO') -and ([string]$prod.Version -match 'ThinkPad')) { return $null }
-    $m = Initialize-MakerSensors ([string]$prod.Vendor) (Get-ProductText $prod)
-    if (-not $m.Sources.Count) { return $null }
-    New-LhmState $prod @{ Maker = $m }
+    New-LhmState $prod @{ Maker = (Initialize-MakerSensors ([string]$prod.Vendor) (Get-ProductText $prod)) }
 }
 
 # One reading. Every value may be $null (sensor not there, driver missing, EC busy).
@@ -390,6 +408,9 @@ function Get-CoreStats($Temps) {
 function Get-LhmInventory($L) {
     $o = New-Object Collections.Generic.List[string]
     $o.Add(('model: {0}; ThinkPad EC: {1}; PawnIO: {2}; LibreHardwareMonitorLib {3}' -f $L.Model, [bool]$L.EcType, $L.PawnIo, $L.Version))
+    # What answers depends on the board and its BIOS, not on the name of the model. No serial numbers.
+    $b = Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction SilentlyContinue
+    $o.Add(('board: {0}; BIOS: {1} ({2})' -f $b.BaseBoardProduct, $b.BIOSVersion, $b.BIOSReleaseDate))
     if ($L.Maker) {
         $o.Add(('[maker''s interface] {0}' -f $(if ($L.Maker.Key) { $L.Maker.Key } else { 'not a brand this program knows' })))
         foreach ($x in $L.Maker.Notes) { $o.Add('  ' + $x) }

@@ -48,6 +48,8 @@ $Inv = [Globalization.CultureInfo]::InvariantCulture
 $Uk = [Globalization.CultureInfo]::GetCultureInfo('uk-UA')
 
 . (Join-Path $PSScriptRoot 'mailer.ps1')   # shared: settings, mail, which laptop this is
+$OldWin = Get-OldWindowsText ([Environment]::OSVersion.Version.Build)
+if ($OldWin) { [void][System.Windows.MessageBox]::Show($OldWin, 'Діагностика ноутбука', 'OK', 'Warning'); exit 1 }
 
 $Engine = Join-Path $PSScriptRoot 'heat-diag.ps1'
 $ReportsDir = Join-Path $PSScriptRoot 'reports'

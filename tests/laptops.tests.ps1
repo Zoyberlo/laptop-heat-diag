@@ -63,6 +63,21 @@ $Fan.A = 0
 $m = Initialize-MakerSensors 'LENOVO' 'LENOVO Legion 5' 'lenovo-feature'
 $s = Read-MakerSample $m $false
 Check 'known from an earlier run: 0 believed at once' ($s.Fan -eq 0 -and -not $m.Silent) ($s | Out-String)
+$Calls.Clear(); $m = Initialize-MakerSensors 'LENOVO' 'LENOVO Legion 5'
+Check 'no Fn+Q mode in this firmware: nothing is said about it' ($null -eq $m.Mode -and ($m.Notes -join '|') -notmatch 'mode') ($m.Notes -join ' | ')
+$keep = $Fw['LENOVO_GAMEZONE_DATA']
+$Fw['LENOVO_GAMEZONE_DATA'] = New-FwClass @{ GetSmartFanMode = $data } { param($m, $a) [pscustomobject]@{ Data = [uint32]1 } }
+$m = Initialize-MakerSensors 'LENOVO' 'LENOVO Legion 5'
+Check 'the Fn+Q mode is read' ($m.Mode -eq 1 -and ($m.Notes -join '|') -match 'mode \(Fn\+Q\): 1') ($m.Notes -join ' | ')
+$Fw['LENOVO_GAMEZONE_DATA'] = $keep
+# a 2021 Legion: only the older class, and its output goes by another name
+$other = $Fw['LENOVO_OTHER_METHOD']; $Fw.Remove('LENOVO_OTHER_METHOD')
+$Fw['LENOVO_FAN_METHOD'] = New-FwClass @{ Fan_GetCurrentFanSpeed = @((New-P 'FanID' 'UInt8' 'in'), (New-P 'Speed' 'SInt32' 'out')) } { param($m, $a) if ($a.FanID -isnot [byte]) { throw 'type' }; [pscustomobject]@{ Speed = 2300 + 100 * $a.FanID; ReturnValue = $true } }
+$m = Initialize-MakerSensors 'LENOVO' 'LENOVO Legion R9000K 2021H'
+$s = Read-MakerSample $m $false
+Check 'Legion of 2021: LENOVO_FAN_METHOD, whatever its output is called' ($m.Active.Kind -eq 'lenovo-fan' -and $s.Fan -eq 2300 -and $s.Fan2 -eq 2400) (($s | Out-String) + ($m.Notes -join ' | '))
+$Fw.Remove('LENOVO_FAN_METHOD'); $Fw['LENOVO_OTHER_METHOD'] = $other
+$m = Initialize-MakerSensors 'LENOVO' 'LENOVO Legion 5' 'lenovo-feature'
 $Fw['LENOVO_OTHER_METHOD'].Answer = { throw 'gone' }
 1..12 | ForEach-Object { $s = Read-MakerSample $m $false }
 $Calls.Clear(); $s = Read-MakerSample $m $false
@@ -83,6 +98,17 @@ $m = Initialize-MakerSensors 'HP' 'HP HP ProBook 450 G8'
 $s = Read-MakerSample $m $true
 Check 'HP business: the CPU fan first, units converted, a dead sensor left out' ($s.Fan -eq 3200 -and $s.Fan2 -eq 2900 -and $s.CpuC -eq 71 -and $s.T['Chassis Temperature'] -eq 40 -and $s.T['Battery'] -eq 31.2 -and -not $s.T.Contains('Dead')) (($s | Out-String) + ($s.T | Out-String))
 
+$Fw['HP_BIOSNumericSensor'] = @((& $hp 'CPU Fan' 12 19 0 0), (& $hp 'GPU Fan' 12 19 0 0), (& $hp 'CPU Temperature' 2 2 0 64)); $Fw.Remove('HPBIOS_BIOSNumericSensor')
+$m = Initialize-MakerSensors 'HP' 'HP HP ZBook Power G9'
+$s = Read-MakerSample $m $true
+Check 'HP business under the other class name; fans that only say 0 are not believed' ($s.CpuC -eq 64 -and $null -eq $s.Fan -and $m.Silent) (($s | Out-String) + ($m.Notes -join ' | '))
+$Fw = @{}
+$m = Initialize-MakerSensors 'HP' 'HP HP 250 G7'
+Check 'HP without any of it: said why' ($m.Sources.Count -eq 0 -and ($m.Notes -join '|') -match 'hp-sensors: no BIOS sensors') ($m.Notes -join ' | ')
+$st = New-LhmState ([pscustomobject]@{ Vendor = 'HP'; Name = 'HP 250 G7'; Version = '' }) @{ Maker = $m }
+$t = (Get-LhmInventory $st) -join '|'
+Check 'the file for the archive: the board, its BIOS and every answer, also with nothing found' ($t -match 'board: .*; BIOS: ' -and $t -match 'hp-sensors: no BIOS sensors' -and $t -match 'hp-bios-11: ') $t
+
 # ---- HP Omen / Victus and others: BIOS queries
 $Fw = @{}; $HpRc = 0
 $Fw['hpqBIntM'] = [pscustomobject]@{ Answer = {
@@ -97,6 +123,9 @@ $m = Initialize-MakerSensors 'HP' 'HP HP Pavilion 15'
 $s = Read-MakerSample $m $false
 Check 'HP, query 0x11: high byte first' ($s.Fan -eq 4352 -and $s.Fan2 -eq 2560 -and $m.Active.Kind -eq 'hp-bios-11') (($s | Out-String) + ($m.Notes -join ' | '))
 Check 'HP: 0x2D is not asked on other models' (($m.Notes -join '|') -notmatch 'hp-bios-2d') ($m.Notes -join ' | ')
+$m = Initialize-MakerSensors 'HP' 'HP OMEN by HP Laptop 17'
+$s = Read-MakerSample $m $false
+Check 'HP Omen answering both queries: 0x2D goes first' ($m.Active.Kind -eq 'hp-bios-2d' -and $s.Fan -eq 4500) (($s | Out-String) + ($m.Notes -join ' | '))
 $HpRc = 4
 $m = Initialize-MakerSensors 'HP' 'HP OMEN by HP Laptop 16'
 $s = Read-MakerSample $m $false
@@ -112,7 +141,7 @@ $Acpi = $null
 $Fw['AsusAtkWmi_WMNB'] = New-FwClass @{ DSTS = @((New-P 'Device_ID' 'UInt32' 'in'), (New-P 'device_status' 'UInt32' 'out')) } { param($m, $a) [pscustomobject]@{ device_status = [uint32]$(if ($a.Device_ID -eq 0x00110013) { 0x10019 } else { 0x1001B }) } }
 $m = Initialize-MakerSensors 'ASUSTeK COMPUTER INC.' 'ROG Strix G15'
 $s = Read-MakerSample $m $false
-Check 'Asus through WMI when the driver does not answer' ($s.Fan -eq 2500 -and $s.Fan2 -eq 2700 -and ($m.Notes -join '|') -match 'asus-acpi: no answer') (($s | Out-String) + ($m.Notes -join ' | '))
+Check 'Asus through WMI when the driver does not answer' ($s.Fan -eq 2500 -and $s.Fan2 -eq 2700 -and ($m.Notes -join '|') -match 'asus-acpi: no answer.*driver: not found') (($s | Out-String) + ($m.Notes -join ' | '))
 Check 'Asus: unsupported and absurd readings' ($null -eq (ConvertFrom-AsusFan 0) -and $null -eq (ConvertFrom-AsusFan 0xFFFE) -and (ConvertFrom-AsusFan 0x10000) -eq 0)
 
 # ---- Acer
@@ -145,7 +174,7 @@ foreach ($x in @(@('HP', 'HP ProBook 450 G5', 'support\.hp\.com', 'Esc.*F2'), @(
     $h = Get-LaptopHelp (& $id $x[0] $x[1])
     $t = (Get-LaptopLines (& $id $x[0] $x[1]) 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz' '10' ([datetime]'2026-12-22')) -join "`n"
     Check ('{0}: links, built-in test, modes' -f $h.Brand) ($h.Drivers -match ('^https://' + $x[2]) -and $h.Test -match $x[3] -and $h.Modes -and $t -match 'Режими, які сповільнюють') ($h | Out-String)
-    Check ('{0}: age, BIOS, Windows 10; nothing about Lenovo' -f $h.Brand) ($t -match 'з 2018 року, тож ноутбуку може бути до 8 років' -and $t -match 'BIOS: X\.10 від 01\.03\.2020\. Йому 6 років' -and $t -match 'Windows 10: звичайна підтримка' -and $t -notmatch 'Lenovo|ThinkPad') $t
+    Check ('{0}: age, BIOS, Windows 10; nothing about Lenovo' -f $h.Brand) ($t -match 'з 2017 року, тож ноутбуку може бути до 9 років' -and $t -match 'BIOS: X\.10 від 01\.03\.2020\. Йому 6 років' -and $t -match 'Windows 10: звичайна підтримка' -and $t -notmatch 'Lenovo|ThinkPad') $t
 }
 $t = (Get-LaptopLines @{ Vendor = 'Dell Inc.'; Name = 'Latitude'; Version = ''; Bios = '1'; BiosDate = [datetime]'2026-01-01' } 'Intel(R) Core(TM) Ultra 7 258V' '11' ([datetime]'2026-12-22')) -join "`n"
 Check 'another brand, new laptop: only what is true for it' ($t -match 'офіційного сайту виробника \(Dell Inc\.\)' -and $t -notmatch 'Вік|Йому|Windows 10') $t
@@ -153,9 +182,10 @@ $t = Get-LaptopLines @{ Vendor = 'Microsoft Corporation'; Name = 'Virtual Machin
 Check 'a virtual machine: nothing' (@($t).Count -eq 0) ($t -join ' ')
 
 # ---- CPU year and temperature limit
-$years = [ordered]@{ 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz' = 2018; 'Intel(R) Core(TM) i7-10510U CPU' = 2019; 'Intel(R) Core(TM) i5-1035G1 CPU' = 2019; '11th Gen Intel(R) Core(TM) i5-1135G7' = 2020; '12th Gen Intel(R) Core(TM) i5-1235U' = 2022
-    '13th Gen Intel(R) Core(TM) i7-13700H' = 2023; 'Intel(R) Core(TM) i7-14650HX' = 2024; 'Intel(R) Core(TM) Ultra 7 155H' = 2023; 'Intel(R) N100' = 2023; 'Intel(R) Celeron(R) N4020 CPU' = 2019; 'Intel(R) Celeron(R) N5100' = 2021
-    'AMD Ryzen 5 PRO 4650U with Radeon Graphics' = 2020; 'AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx' = 2019; 'AMD Ryzen 7 7840HS w/ Radeon 780M' = 2023; 'AMD Ryzen AI 9 HX 370' = 2024; 'AMD EPYC 7763' = $null }
+$years = [ordered]@{ 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz' = 2017; 'Intel(R) Core(TM) i5-8265U CPU' = 2018; 'Intel(R) Core(TM) i7-10510U CPU' = 2019; 'Intel(R) Core(TM) i5-1035G1 CPU' = 2019; '11th Gen Intel(R) Core(TM) i5-1135G7' = 2020; '12th Gen Intel(R) Core(TM) i5-1235U' = 2022
+    '13th Gen Intel(R) Core(TM) i7-13700H' = 2023; 'Intel(R) Core(TM) i7-14650HX' = 2024; 'Intel(R) Core(TM) Ultra 7 155H' = 2023; 'Intel(R) N100' = 2023; 'Intel(R) Celeron(R) N4020 CPU' = 2019; 'Intel(R) Celeron(R) N4000 CPU @ 1.10GHz' = 2017; 'Intel(R) Celeron(R) N5100' = 2021
+    'AMD Ryzen 5 PRO 4650U with Radeon Graphics' = 2020; 'AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx' = 2019; 'AMD Ryzen 7 7840HS w/ Radeon 780M' = 2023; 'AMD Ryzen AI 9 HX 370' = 2024; 'AMD EPYC 7763' = $null
+    'AMD Ryzen 5 2500U with Radeon Vega Mobile Gfx' = 2017; 'AMD Ryzen 3 2200U' = 2018; 'AMD Athlon 300U with Radeon Vega Mobile Gfx' = 2019; 'AMD Athlon Silver 3050U' = 2020; 'AMD Ryzen 7 260 w/ Radeon 780M' = 2025; 'AMD A9-9425 RADEON R5' = $null }
 $bad = @($years.Keys | Where-Object { (Get-CpuYear $_) -ne $years[$_] } | ForEach-Object { '{0} -> {1}' -f $_, (Get-CpuYear $_) })
 Check 'CPU years' (-not $bad.Count) ($bad -join '; ')
 $l = Get-CpuLimits 'AMD Ryzen 5 PRO 4650U with Radeon Graphics' $null
@@ -166,6 +196,11 @@ $l = Get-CpuLimits 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz'; $l2 = Get-CpuLimi
 Check 'Intel: 100 °C, or what the chip itself reported' ($l.Max -eq 100 -and $l.Hot -eq 97 -and $l.Warm -eq 92 -and $l2.Max -eq 90 -and $l2.Hot -eq 87) ($l2 | Out-String)
 $l = Get-CpuLimits 'Intel(R) Core(TM) Ultra 7 155H'
 Check 'Core Ultra H: 110 °C, called hot from 105' ($l.Max -eq 110 -and $l.Hot -eq 105) ($l | Out-String)
+$lims = [ordered]@{ 'Intel(R) Celeron(R) N4000 CPU @ 1.10GHz' = 105; 'Intel(R) Pentium(R) Silver N5030' = 105; 'Intel(R) N100' = 105; 'Intel(R) Core(TM) i3-N305' = 105; 'Intel(R) Celeron(R) CPU 3867U' = 100; '11th Gen Intel(R) Core(TM) i5-1135G7' = 100
+    'AMD Ryzen 7 260 w/ Radeon 780M' = 100; 'AMD Ryzen 7 PRO 250' = 100; 'AMD Ryzen 5 2500U with Radeon Vega Mobile Gfx' = 95; 'AMD Ryzen 7 5800H' = 95; 'AMD Ryzen 7 7745HX' = 100; 'AMD A9-9425 RADEON R5, 5 COMPUTE CORES 2C+3G' = 90 }
+$bad = @($lims.Keys | Where-Object { (Get-CpuLimits $_).Max -ne $lims[$_] } | ForEach-Object { '{0} -> {1}' -f $_, (Get-CpuLimits $_).Max })
+Check 'the limit by the name of the CPU' (-not $bad.Count -and (Get-CpuLimits 'AMD A9-9425').Hot -eq 87 -and (Get-CpuLimits 'Intel(R) N100').Hot -eq 102) ($bad -join '; ')
+Check 'Windows 10 older than 1809: said so, newer ones not' ((Get-OldWindowsText 17134) -match '17134.*1809' -and (Get-OldWindowsText 17763) -eq '' -and (Get-OldWindowsText 26200) -eq '')
 Check 'a nonsense limit is not taken' ((Get-CpuLimits 'Intel(R) Core(TM) i5-8250U' 7).Max -eq 100)
 
 # ---------------------------------------------------------------- a whole daily report from files: not a ThinkPad
