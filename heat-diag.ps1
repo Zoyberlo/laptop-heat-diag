@@ -565,17 +565,24 @@ $EvKpp     = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windo
 $EvWhea    = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $Since })
 $WheaGroups = @(); $WheaCount = $EvWhea.Count
 if ($SharedOk) { $WheaGroups = @(Get-WheaGroups $EvWhea | Where-Object { $_ }); $WheaCount = [int]($WheaGroups | Measure-Object Count -Sum).Sum }
-$EvSys     = @(Get-Events @{ LogName = 'System'; Id = 41, 6008, 1074, 1001, 4101, 129, 153, 7, 11, 51, 2004, 12, 13; StartTime = $Since } 3000)
+# Errors of the graphics driver. A driver that fails writes them by the thousand, also under the numbers of the disk
+# events (153, 13): they are read apart, so that they do not push the shutdowns and disk errors out of the list below.
+$EvGpu     = @(foreach ($p in 'nvlddmkm', 'amdkmdag', 'amdwddmg', 'amdkmdap', 'igfx', 'igfxn', 'igfxnd') { Get-Events @{ LogName = 'System'; ProviderName = $p; Level = 1, 2, 3; StartTime = $Since } 5000 })
+$EvSys     = @(Get-Events @{ LogName = 'System'; Id = 41, 6008, 1074, 1001, 4101, 2004; StartTime = $Since } 3000) +
+    @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 12, 13; StartTime = $Since } 1000) +
+    @(Get-Events @{ LogName = 'System'; Id = 129, 153, 7, 11, 51; StartTime = $Since } 8000 | Where-Object { $_.ProviderName -notmatch '^(nvlddmkm|amd(kmdag|wddmg|kmdap)|igfxn?d?)$' })
 # Only the real crash/hang records: other providers use the same ids for unrelated text (".NET Runtime" 1000 is
-# Windows' own telemetry, several lines long).
-$EvApp     = @(Get-Events @{ LogName = 'Application'; ProviderName = 'Application Error', 'Application Hang'; Id = 1000, 1002; StartTime = $Since })
+# Windows' own telemetry, several lines long). Apart as well: one program can crash a thousand times a day.
+$EvApp     = @(Get-Events @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $Since } 5000) +
+    @(Get-Events @{ LogName = 'Application'; ProviderName = 'Application Hang'; Id = 1002; StartTime = $Since })
 $EvWer     = @(Get-Events @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001; StartTime = $Since } 500)
 $EvThermal = @(Get-Events @{ LogName = 'Microsoft-Windows-Kernel-Power/Thermal-Operational'; StartTime = $Since })
 $EvPerf    = @(Get-Events @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; StartTime = $Since } 500)
 # Windows Memory Diagnostic writes its result at the first logon after the test (any date, not only the last N days).
 $EvMemDiag = @(Get-Events @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-MemoryDiagnostics-Results' } 5)
 
-$KeyEvents = @($EvKpp + $EvWhea + $EvSys + $EvApp + $EvWer + $EvThermal + $EvPerf) | Where-Object { $_ } | Sort-Object TimeCreated | ForEach-Object {
+# the newest 300 driver errors and crashes are enough here; the totals are in the files with "grouped"
+$KeyEvents = @($EvKpp + $EvWhea + $EvSys + @($EvApp | Where-Object { $_.Id -eq 1000 } | Select-Object -First 300) + @($EvApp | Where-Object { $_.Id -eq 1002 }) + @($EvGpu | Select-Object -First 300) + $EvWer + $EvThermal + $EvPerf) | Where-Object { $_ } | Sort-Object TimeCreated | ForEach-Object {
     [pscustomobject]@{
         Time     = Format-When $_.TimeCreated 'yyyy-MM-dd HH:mm:ss'
         Log      = $_.LogName
@@ -603,8 +610,10 @@ function Group-EventList($Events) {
         }
     } | Sort-Object Count -Descending
 }
-$SysWarn = @(Get-Events @{ LogName = 'System'; Level = 1, 2, 3; StartTime = $Since } 3000)
-$AppErr  = @(Get-Events @{ LogName = 'Application'; Level = 1, 2; StartTime = $Since } 3000)
+# one service that fails all the time writes thousands a day: with a small limit the list would hold that day only
+$SysWarn = @(Get-Events @{ LogName = 'System'; Level = 1, 2, 3; StartTime = $Since } 20000)
+$AppErr  = @(Get-Events @{ LogName = 'Application'; Level = 1, 2; StartTime = $Since } 20000)
+foreach ($x in @('System', $SysWarn), @('Application', $AppErr)) { if (@($x[1]).Count -ge 20000) { $Notes.Add(('Журнал {0}: помилок понад 20000, у списку лише новіші за {1}' -f $x[0], (Format-When $x[1][-1].TimeCreated))) } }
 Save-Csv (Group-EventList $SysWarn) 'events_system_grouped.csv'
 Save-Csv (Group-EventList $AppErr) 'events_application_grouped.csv'
 Save-Csv (Group-EventList ($EvThermal + $EvPerf)) 'events_thermal_perf_grouped.csv'
@@ -615,8 +624,11 @@ $Sec = New-Object System.Collections.Generic.List[object]
 $SecKeys = @{}
 # Number of the list of security checks, written to summary.txt. The comparison with an earlier run must not call
 # something "new" only because the older version did not look for it: name the new categories in $SecNewIn.
-$SecRev = 2
-$SecNewIn = @{ 2 = @('Заборона запуску', 'Закрита папка', 'Блокування антивіруса', 'Прихована програма', 'Чужий доступ', 'Обмеження Windows', 'Не встановилося') }
+$SecRev = 3
+$SecNewIn = @{
+    2 = @('Заборона запуску', 'Закрита папка', 'Блокування антивіруса', 'Прихована програма', 'Чужий доступ', 'Обмеження Windows', 'Не встановилося')
+    3 = @('Енергія програм', 'Розширення браузера')
+}
 # Severity: high = looks malicious / miner, activator = traces of a piracy activator,
 # review = unusual, check by hand, info = context.
 function Add-Sec([string]$Severity, [string]$Category, [string]$Item, [string]$Detail) {
@@ -671,6 +683,19 @@ function Get-Sig([string]$Path) {
     $r
 }
 
+# The state of a signature in words.
+function Get-SigText([string]$Status) {
+    switch ($Status) {
+        'Valid' { 'з дійсним підписом' }
+        'NotSigned' { 'без підпису' }
+        'Missing' { 'файлу вже немає' }
+        'HashMismatch' { 'підпис не збігається: файл змінили після підписання' }
+        'NotTrusted' { 'підписана, але підпису Windows не довіряє' }
+        'Error' { 'підпис прочитати не вдалося' }
+        default { "підпис не підтверджено: $Status" }
+    }
+}
+
 # Executable from a command line: quoted path, path up to .exe, or a bare name from System32.
 function Get-ExePath([string]$Command) {
     if (-not $Command) { return $null }
@@ -688,6 +713,12 @@ function Get-ExePath([string]$Command) {
     $p
 }
 
+# An entry whose file is not there: harmless, usually left by a removed program. Without administrator rights the files
+# of other users are not visible, and that is not the same.
+function Get-LeftoverText([string]$Exe, [string]$Full) {
+    if (-not $IsAdmin -and $Exe -match '^[A-Z]:\\Users\\' -and -not $Exe.StartsWith($env:USERPROFILE + '\', [StringComparison]::OrdinalIgnoreCase)) { return "файл іншого користувача, без прав адміністратора його не видно: $Full" }
+    "запис лишився від видаленої програми, самого файлу вже немає: $Full"
+}
 # Signatures cost ~0.1 s each: checked for autoruns (-NeedSig) and for anything in user folders.
 function Test-Command([string]$Category, [string]$Item, [string]$Command, [string]$Arguments = '', [switch]$NeedSig) {
     $full = ('{0} {1}' -f $Command, $Arguments).Trim()
@@ -697,7 +728,8 @@ function Test-Command([string]$Category, [string]$Item, [string]$Command, [strin
     if ("$Item $full" -match $MinerRx -or $full -match $MinerCmdRx) { Add-Sec 'high' $Category $Item "схоже на майнер: $full" }
     elseif ("$Item $full" -match $ActRx) { Add-Sec 'activator' $Category $Item $full }
     elseif ($leaf -match $ScriptHostRx -and $full -match $RiskyArgRx) { Add-Sec 'review' $Category $Item "інтерпретатор скриптів із підозрілими параметрами: $full" }
-    elseif ($exe -and $exe -match $UserWritableRx -and $sig -and $sig.Status -ne 'Valid') { Add-Sec 'review' $Category $Item ('програма без підпису ({0}) у папці користувача: {1}' -f $sig.Status, $full) }
+    elseif ($exe -and $exe -match $UserWritableRx -and $sig -and $sig.Status -eq 'Missing') { Add-Sec 'info' $Category $Item (Get-LeftoverText $exe $full) }
+    elseif ($exe -and $exe -match $UserWritableRx -and $sig -and $sig.Status -ne 'Valid') { Add-Sec 'review' $Category $Item ('програма в папці користувача, {0}: {1}' -f (Get-SigText $sig.Status), $full) }
     [pscustomobject]@{
         Exe       = $exe
         Signature = if ($sig) { $sig.Status } else { '' }
@@ -865,11 +897,16 @@ foreach ($s in $Services) {
         $sd = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)\Parameters" -Name ServiceDll -ErrorAction SilentlyContinue).ServiceDll
         if ($sd) {
             $sdx = [Environment]::ExpandEnvironmentVariables($sd)
-            if ($sdx -notmatch '\\Windows\\(System32|SysWOW64)\\') { Add-Sec 'review' 'Служба' $s.Name "DLL служби svchost поза System32: $sdx (підпис: $((Get-Sig $sdx).Status))" }
+            if ($sdx -notmatch '\\Windows\\(System32|SysWOW64)\\') {
+                $ds = (Get-Sig $sdx).Status
+                Add-Sec $(if ($ds -eq 'Missing') { 'info' } else { 'review' }) 'Служба' $s.Name ('DLL служби svchost поза System32, {0}: {1}' -f (Get-SigText $ds), $sdx)
+            }
         }
     } elseif ($exe -and ($s.State -eq 'Running' -or $s.StartMode -eq 'Auto')) {
         $sig = Get-Sig $exe
-        if ($sig.Status -ne 'Valid') { Add-Sec $(if ($exe -match $UserWritableRx) { 'high' } else { 'review' }) 'Служба' $s.Name ('файл служби без дійсного підпису ({0}): {1}' -f $sig.Status, $s.PathName) }
+        if ($sig.Status -eq 'Missing' -and $s.State -ne 'Running') { Add-Sec 'info' 'Служба' $s.Name (Get-LeftoverText $exe $s.PathName) }
+        elseif ($sig.Status -eq 'Missing') { Add-Sec 'review' 'Служба' $s.Name ('служба працює, але її файлу за цим шляхом не видно: {0}' -f $s.PathName) }
+        elseif ($sig.Status -ne 'Valid') { Add-Sec $(if ($exe -match $UserWritableRx) { 'high' } else { 'review' }) 'Служба' $s.Name ('файл служби {0}: {1}' -f (Get-SigText $sig.Status), $s.PathName) }
     }
 }
 $SysDrivers = @(Invoke-Safe 'Win32_SystemDriver' { Get-CimInstance Win32_SystemDriver -Property Name, DisplayName, PathName, State, StartMode })
@@ -1169,16 +1206,203 @@ $HidRows = @(foreach ($f in @($HidFiles | Sort-Object { -not $_.Hard } | Select-
         [pscustomobject]@{ Path = $f.Path; HiddenAndSystem = $f.Hard; SizeMB = $f.SizeMB; Created = (Format-When $f.Created); Signature = $sig.Status; Signer = $sig.Signer }
     })
 Save-Csv $HidRows 'hidden_programs.csv'
-foreach ($f in @($HidRows | Where-Object { $_.Signature -ne 'Valid' })) {
-    Add-Sec $(if ($f.HiddenAndSystem) { 'high' } else { 'review' }) 'Прихована програма' $f.Path ('Без дійсного підпису ({0}), {1} МБ, створено {2}. {3}' -f $f.Signature, (Num $f.SizeMB), $f.Created,
+# Unsigned files that are only marked as hidden, three and more programs in one place: a copied old profile marks all of
+# them, so one line is enough. Hidden system files are always shown one by one.
+function Group-HiddenRows($Rows) {
+    $rx = '^([A-Z]:\\(?:Users\\[^\\]+\\AppData|ProgramData|Users\\Public|Windows\\Temp))\\'
+    foreach ($g in @($Rows | Where-Object { $_.Signature -notin 'Valid', 'Missing' -and -not $_.HiddenAndSystem -and $_.Path -match $rx } | Group-Object { $null = $_.Path -match $rx; $Matches[1] })) {
+        if (@($g.Group | Group-Object { Split-Path $_.Path -Parent }).Count -ge 3) { [pscustomobject]@{ Root = $g.Name; Rows = @($g.Group) } }
+    }
+}
+$HidGroups = @(Group-HiddenRows $HidRows)
+foreach ($g in $HidGroups) {
+    $dates = @($g.Rows | ForEach-Object { ([string]$_.Created -split ' ')[0] } | Sort-Object -Unique)
+    Add-Sec 'review' 'Прихована програма' ('{0} (кілька файлів)' -f $g.Root) ('Програм без підпису, позначених як приховані: {0}, створені {1}: {2}. Коли їх багато й з одного дня, це зазвичай скопійований старий профіль, а не вірус. Повний список у hidden_programs.csv.' -f
+        $g.Rows.Count, $(if ($dates.Count -gt 1) { $dates[0] + ' – ' + $dates[-1] } else { $dates[0] }), (@($g.Rows | Select-Object -First 8 | ForEach-Object { $_.Path.Substring($g.Root.Length + 1) }) -join '; '))
+}
+foreach ($f in @($HidRows | Where-Object { $_.Signature -notin 'Valid', 'Missing' })) {
+    if (-not $f.HiddenAndSystem -and @($HidGroups | Where-Object { $_.Rows -contains $f }).Count) { continue }
+    Add-Sec $(if ($f.HiddenAndSystem) { 'high' } else { 'review' }) 'Прихована програма' $f.Path ('Файл {0}, {1} МБ, створено {2}. {3}' -f (Get-SigText $f.Signature), (Num $f.SizeMB), $f.Created,
         $(if ($f.HiddenAndSystem) { 'Файл або його папку позначено як прихований системний: Провідник не показує таке, навіть коли увімкнено показ прихованих файлів. Так ховаються майнери.' } else { 'Файл позначено як прихований.' }))
 }
-# Folders one well-known family of trojan miners makes; the sound driver of Realtek does not live there.
-foreach ($n in 'RealtekHD', 'ReaItekHD', 'WindowsTask', 'Windows Tasks Service') {
+foreach ($n in $TrojanDirs) {
     $d = Join-Path $env:ProgramData $n
     if (-not (Test-Path -LiteralPath $d)) { continue }
     $exes = @(Get-ChildItem -LiteralPath $d -Recurse -Force -File -Filter '*.exe' -ErrorAction SilentlyContinue | Select-Object -First 5)
     Add-Sec $(if ($exes.Count) { 'high' } else { 'review' }) 'Прихована програма' $d $(if ($exes.Count) { 'У папці з такою назвою відома родина троянів тримає майнер: {0}. Справжній драйвер звуку Realtek живе не тут.' -f (($exes | ForEach-Object { $_.Name }) -join ', ') } else { 'Папку з такою назвою створює відома родина троянів-майнерів. Програм у ній зараз немає: схоже на залишок після чищення.' })
+}
+
+# --- browser extensions. Stealers of passwords and adware come as an extension loaded from a folder instead of the
+# store, or as one forced by a policy, so that it has no "Remove" button. Only the lists of extensions are read here:
+# no history, no passwords, no cookies. The program does not remove anything.
+$BrowserRoots = [ordered]@{
+    'Chrome' = 'AppData\Local\Google\Chrome\User Data'; 'Chrome Beta' = 'AppData\Local\Google\Chrome Beta\User Data'; 'Edge' = 'AppData\Local\Microsoft\Edge\User Data'
+    'Brave' = 'AppData\Local\BraveSoftware\Brave-Browser\User Data'; 'Vivaldi' = 'AppData\Local\Vivaldi\User Data'; 'Chromium' = 'AppData\Local\Chromium\User Data'
+    'Yandex' = 'AppData\Local\Yandex\YandexBrowser\User Data'; 'Opera' = 'AppData\Roaming\Opera Software\Opera Stable'; 'Opera GX' = 'AppData\Roaming\Opera Software\Opera GX Stable'
+}
+$StoreRx = '^https?://(clients2\.google\.com/service/update2|update\.googleapis\.com/service/update2|edge\.microsoft\.com/extensionwebstorebase|extension-updates\.opera\.com|extension-updates\.brave\.com|api\.browser\.yandex\.)'
+$ExtDropRx = '\\AppData\\|\\Temp\\|^[A-Z]:\\ProgramData\\|\\Users\\Public\\'   # where programs put an extension; a person who loads one keeps it elsewhere
+$JsonReader = $null
+# ConvertFrom-Json fails on names that differ only in case, and browsers' files have them.
+function Read-JsonFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction SilentlyContinue)) { return $null }
+    if (-not $script:JsonReader) {
+        Add-Type -AssemblyName System.Web.Extensions
+        $script:JsonReader = New-Object Web.Script.Serialization.JavaScriptSerializer
+        $script:JsonReader.MaxJsonLength = [int]::MaxValue; $script:JsonReader.RecursionLimit = 500
+    }
+    # the browser may be running and writing
+    $fs = New-Object IO.FileStream $Path, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]'ReadWrite, Delete')
+    try { $rd = New-Object IO.StreamReader $fs; $script:JsonReader.DeserializeObject($rd.ReadToEnd()) } finally { $fs.Dispose() }
+}
+function Get-JsonValue($O, [string[]]$Keys) {
+    foreach ($k in $Keys) {
+        if ($O -isnot [Collections.IDictionary] -or -not $O.ContainsKey($k)) { return $null }
+        $O = $O[$k]
+    }
+    $O
+}
+# The name in the language of the extension: a manifest often has only "__MSG_appName__".
+function Get-ExtensionName($Manifest, [string]$Dir, [string]$Id) {
+    $n = [string](Get-JsonValue $Manifest 'name')
+    if ($n -match '^__MSG_(.+)__$') {
+        $key = $Matches[1]; $n = ''
+        foreach ($l in @([string](Get-JsonValue $Manifest 'default_locale'), 'en', 'en_US') | Where-Object { $_ }) {
+            try { $m = Read-JsonFile (Join-Path $Dir "_locales\$l\messages.json") } catch { continue }
+            if (-not $m) { continue }
+            $k = @($m.Keys | Where-Object { $_ -ieq $key })[0]
+            if ($k) { $n = [string](Get-JsonValue $m $k, 'message') }
+            if ($n) { break }
+        }
+    }
+    if ($n) { Short $n 80 } else { $Id }
+}
+# What it may do, in words; '' when nothing that matters.
+function Get-ExtensionAccess($Manifest) {
+    $all = @(@(Get-JsonValue $Manifest 'permissions') + @(Get-JsonValue $Manifest 'host_permissions') | Where-Object { $_ -is [string] })
+    foreach ($c in @(Get-JsonValue $Manifest 'content_scripts')) { $all += @(@(Get-JsonValue $c 'matches') | Where-Object { $_ }) }
+    $o = @()
+    if (@($all | Where-Object { $_ -match '^(<all_urls>|(\*|https?)://\*/\*?)$' }).Count) { $o += 'читає всі сайти' }
+    if ($all -contains 'cookies') { $o += 'cookies (входи на сайти)' }
+    if (@($all | Where-Object { $_ -in 'webRequest', 'declarativeNetRequest', 'debugger', 'proxy' }).Count) { $o += 'керує мережевими запитами' }
+    if ($all -contains 'nativeMessaging') { $o += 'звʼязок із програмою на компʼютері' }
+    $o -join ', '
+}
+function Get-ChromiumProfiles([string]$UserHome) {
+    foreach ($b in $BrowserRoots.Keys) {
+        $root = Join-Path $UserHome $BrowserRoots[$b]
+        if (-not (Test-Path -LiteralPath $root -ErrorAction SilentlyContinue)) { continue }
+        foreach ($d in @($root) + @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) {
+            if ((Test-Path -LiteralPath (Join-Path $d 'Secure Preferences')) -or (Test-Path -LiteralPath (Join-Path $d 'Preferences'))) { [pscustomobject]@{ Browser = $b; Dir = $d } }
+        }
+    }
+}
+# "location" says how it got there: 1 the store or a file, 2 3 6 another program, 4 8 a folder, 7 9 a policy, 5 10 a
+# part of the browser. "cws-info" is what the store told the browser: violation 1 malware, 2 against the rules.
+function Get-ChromiumExtensions([string]$Dir, [string]$Browser, [string]$User) {
+    $seen = @{}
+    foreach ($f in 'Secure Preferences', 'Preferences') {
+        $set = Get-JsonValue (Read-JsonFile (Join-Path $Dir $f)) 'extensions', 'settings'
+        if ($set -isnot [Collections.IDictionary]) { continue }
+        foreach ($id in @($set.Keys)) {
+            $x = $set[$id]
+            $loc = Get-JsonValue $x 'location'
+            if ($seen.ContainsKey($id) -or $null -eq $loc -or [int]$loc -in 5, 10) { continue }
+            $seen[$id] = 1
+            $path = [string](Get-JsonValue $x 'path')
+            if (-not $path) { continue }
+            if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path (Join-Path $Dir 'Extensions') $path }
+            $man = Get-JsonValue $x 'manifest'
+            if (-not $man) { try { $man = Read-JsonFile (Join-Path $path 'manifest.json') } catch { } }
+            $url = [string](Get-JsonValue $man 'update_url')
+            $off = Get-JsonValue $x 'disable_reasons'
+            $state = Get-JsonValue $x 'state'
+            $bad = 0
+            foreach ($v in (Get-JsonValue $x 'cws-info', 'violation-type'), (Get-JsonValue $x 'blacklist_state'), (Get-JsonValue $x 'blocklist_state')) { if ($v -is [int] -and $v -gt 0 -and ($bad -eq 0 -or $v -lt $bad)) { $bad = $v } }
+            [pscustomobject]@{
+                Browser = $Browser; User = $User; Profile = (Split-Path $Dir -Leaf); Name = (Get-ExtensionName $man $path $id); Id = $id
+                Version = [string](Get-JsonValue $man 'version')
+                Source  = $(switch ([int]$loc) { { $_ -in 4, 8 } { 'folder' } { $_ -in 7, 9 } { 'policy' } { $_ -in 2, 3, 6 } { 'program' } default { 'file' } })
+                Store   = [bool]((Get-JsonValue $x 'from_webstore') -eq $true -or $url -match $StoreRx)
+                Enabled = -not (($off -is [int] -and $off -ne 0) -or ($off -is [array] -and $off.Count) -or ($state -is [int] -and $state -ne 1))
+                Bad     = $bad; Access = (Get-ExtensionAccess $man); Path = $path
+            }
+        }
+    }
+}
+# Firefox accepts only extensions that Mozilla has signed (signedState 1 and up); others work in special editions.
+function Get-FirefoxExtensions([string]$UserHome, [string]$User) {
+    foreach ($d in @(Get-ChildItem -LiteralPath (Join-Path $UserHome 'AppData\Roaming\Mozilla\Firefox\Profiles') -Directory -Force -ErrorAction SilentlyContinue)) {
+        foreach ($a in @(Get-JsonValue (Read-JsonFile (Join-Path $d.FullName 'extensions.json')) 'addons')) {
+            if ((Get-JsonValue $a 'type') -ne 'extension' -or [string](Get-JsonValue $a 'location') -match '^app-(builtin|system)') { continue }
+            $sg = Get-JsonValue $a 'signedState'
+            $how = [string](Get-JsonValue $a 'installTelemetryInfo', 'source')
+            [pscustomobject]@{
+                Browser = 'Firefox'; User = $User; Profile = $d.Name; Name = (Short ([string]$(if ($n = Get-JsonValue $a 'defaultLocale', 'name') { $n } else { Get-JsonValue $a 'id' })) 80); Id = [string](Get-JsonValue $a 'id')
+                Version = [string](Get-JsonValue $a 'version')
+                Source  = $(if ($how -eq 'enterprise-policy') { 'policy' } elseif ($how -match 'temporary') { 'folder' } elseif ((Get-JsonValue $a 'foreignInstall') -eq $true) { 'program' } else { 'file' })
+                Store   = [bool]($sg -is [int] -and $sg -ge 1)
+                Enabled = [bool](Get-JsonValue $a 'active')
+                Bad     = $(if ((Get-JsonValue $a 'blocklistState') -eq 2) { 1 } else { 0 })
+                Access  = (Get-ExtensionAccess @{ permissions = @(@(Get-JsonValue $a 'userPermissions', 'permissions') + @(Get-JsonValue $a 'userPermissions', 'origins')) }); Path = [string](Get-JsonValue $a 'path')
+            }
+        }
+    }
+}
+# $Managed: a work computer in a domain, where policies are normal.
+function Get-ExtensionFindings($Rows, [bool]$Managed) {
+    foreach ($x in @($Rows | Where-Object { $_ })) {
+        $item = '{0} ({1}): {2}{3}' -f $x.Browser, $x.User, $x.Name, $(if ($x.Name -ne $x.Id) { ' [' + $x.Id + ']' } else { '' })
+        $can = $(if ($x.Access) { ' Може: {0}.' -f $x.Access } else { '' })
+        $sev = ''; $txt = ''
+        if ($x.Bad -eq 1) { $sev = $(if ($x.Enabled) { 'high' } else { 'review' }); $txt = 'Магазин розширень позначив його як шкідливе. Видаліть його.' }
+        elseif (-not $x.Enabled) { continue }
+        elseif ("$($x.Name)" -match $ProxyRx) { [pscustomobject]@{ Severity = 'high'; Category = 'Продаж інтернет-каналу'; Item = $item; Detail = 'Розширення браузера ' + $ProxyText }; continue }
+        elseif ($x.Source -eq 'folder') {
+            if ($x.Browser -ne 'Firefox' -and -not (Test-Path -LiteralPath $x.Path -ErrorAction SilentlyContinue)) { continue }
+            if ($x.Path -match $ExtDropRx) { $sev = 'high'; $txt = 'Завантажено не з магазину, а з папки {0}. Так у браузер ставлять викрадачів паролів і входів. Видаліть його й цю папку.' -f $x.Path }
+            else { $sev = 'review'; $txt = 'Завантажено не з магазину, а з папки {0}. Так роблять, коли самі пишуть розширення. Якщо це не ви, видаліть.' -f $x.Path }
+        }
+        elseif ($x.Source -eq 'policy' -and -not $Managed) { $sev = 'review'; $txt = 'Встановлено примусово, через політику, тож у браузері його не можна видалити. Так буває на робочих компʼютерах; на домашньому так закріплюються рекламні й шкідливі розширення.' }
+        elseif ($x.Bad -eq 2) { $sev = 'review'; $txt = 'Магазин зняв його за порушення правил. Краще видаліть.' }
+        elseif (-not $x.Store) { $sev = 'review'; $txt = $(if ($x.Source -eq 'program') { 'Його додала інша програма, і воно не з магазину.' } else { 'Воно не з магазину розширень.' }) + ' Якщо ви його не знаєте, видаліть.' }
+        if ($sev) { [pscustomobject]@{ Severity = $sev; Category = 'Розширення браузера'; Item = $item; Detail = $txt + $can } }
+    }
+}
+$ExtRows = @()
+foreach ($u in $UserDirs) {
+    foreach ($p in @(Get-ChromiumProfiles $u.FullName)) { try { $ExtRows += @(Get-ChromiumExtensions $p.Dir $p.Browser $u.Name) } catch { $Notes.Add(('Розширення {0}, профіль {1}: {2}' -f $p.Browser, (Split-Path $p.Dir -Leaf), $_.Exception.Message)) } }
+    try { $ExtRows += @(Get-FirefoxExtensions $u.FullName $u.Name) } catch { $Notes.Add('Розширення Firefox: ' + $_.Exception.Message) }
+}
+$ExtRows = @($ExtRows | Where-Object { $_ })
+Save-Csv $ExtRows 'browser_extensions.csv'
+foreach ($f in @(Get-ExtensionFindings $ExtRows $InDomain)) { Add-Sec $f.Severity $f.Category $f.Item $f.Detail }
+if ($ExtRows.Count) { Add-Sec 'info' 'Розширення браузера' 'Переглянуто' ('{0}. Повний список у browser_extensions.csv.' -f ((@($ExtRows | Group-Object Browser | ForEach-Object { '{0}: {1}, з них увімкнено {2}' -f $_.Name, $_.Count, @($_.Group | Where-Object { $_.Enabled }).Count })) -join '; ')) }
+# a browser shortcut changed so that it loads an extension from a folder at every start
+function Get-ShortcutExtension([string]$Target, [string]$Arguments) {
+    if ($Target -match '\\(chrome|msedge|brave|vivaldi|opera|launcher|browser|chromium)\.exe$' -and $Arguments -match '--load-extension=("[^"]+"|\S+)') { $Matches[1].Trim('"') }
+}
+if ($Shell) {
+    $lnkDirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:PUBLIC\Desktop") + @($UserDirs | ForEach-Object { foreach ($s in 'Desktop', 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs', 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar') { Join-Path $_.FullName $s } })
+    foreach ($d in $lnkDirs) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $d -File -Force -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
+            try { $lnk = $Shell.CreateShortcut($f.FullName); $dir = Get-ShortcutExtension $lnk.TargetPath $lnk.Arguments } catch { continue }
+            if ($dir) { Add-Sec $(if ($dir -match $ExtDropRx) { 'high' } else { 'review' }) 'Розширення браузера' ('Ярлик ' + $f.FullName) ('Ярлик змінено: щоразу, коли браузер відкривають через нього, він завантажує розширення з папки {0}. Так роблять викрадачі паролів. Видаліть ярлик і створіть новий.' -f $dir) }
+        }
+    }
+}
+# forced by a policy, also when the browser has not put them in yet
+if (-not $InDomain) {
+    foreach ($pb in @('Chrome', 'Google\Chrome'), @('Edge', 'Microsoft\Edge'), @('Brave', 'BraveSoftware\Brave')) {
+        foreach ($hive in @('HKLM:\SOFTWARE') + @($UserSids | ForEach-Object { "Registry::HKEY_USERS\$_\Software" })) {
+            foreach ($v in @(Get-RegList "$hive\Policies\$($pb[1])\ExtensionInstallForcelist")) {
+                $id = ([string]$v -split ';')[0]; $url = ([string]$v -split ';')[1]
+                if (-not $id) { continue }
+                $own = $url -and $url -notmatch $StoreRx
+                Add-Sec $(if ($own) { 'high' } else { 'review' }) 'Розширення браузера' ('{0}: примусове встановлення {1}' -f $pb[0], $id) ('Політика ставить це розширення сама й не дає видалити{0}. На домашньому компʼютері так роблять рекламні й шкідливі програми.' -f $(if ($own) { ", і бере його не з магазину: $url" } else { '' }))
+            }
+        }
+    }
 }
 
 # --- somebody else's access: Windows users, administrators, Remote Desktop, remote control programs
@@ -1301,7 +1525,7 @@ function Test-Processes {
         if ($name -ieq 'MsMpEng.exe' -and $path -and $path -notmatch 'Windows Defender') { Add-Sec 'high' 'Процес' $item "підроблений процес Defender: $path" }
         if ($path -and $path -match $UserWritableRx) {
             $sig = Get-Sig $path
-            if ($sig.Status -ne 'Valid') { Add-Sec 'review' 'Процес' $item ('без дійсного підпису ({0}), запущено з папки користувача: {1}' -f $sig.Status, $cmd) }
+            if ($sig.Status -ne 'Valid') { Add-Sec 'review' 'Процес' $item ('запущено з папки користувача, {0}: {1}' -f $(if ($sig.Status -eq 'Missing') { 'а самого файлу за цим шляхом не видно' } else { 'файл ' + (Get-SigText $sig.Status) }), $cmd) }
         }
         if (($name -replace '\.exe$', '') -match $ScriptHostRx -and $cmd -match $RiskyArgRx) { Add-Sec 'review' 'Процес' $item "інтерпретатор скриптів із підозрілими параметрами: $cmd" }
     }
@@ -1986,6 +2210,107 @@ foreach ($c in $Net) {
     }
 }
 
+# --- what used the energy in the last days. Windows keeps it per program (SRUM), "powercfg /srumutil" writes it out.
+# This shows a program that is not running now: a miner that hides from the check or was removed the day before.
+# Energy is in mJ, TimeStamp is the end of an interval in UTC. Rows "EMI_..." are meters of the processor, not programs.
+function Get-SrumName([string]$Id) {
+    if ($Id -match '^\\Device\\') { return ($Id -split '\\')[-1] }
+    if ($Id -match '^(?:[0-9A-Z]{6,}\.)?(.+?)_\d[\d.]*_') { return $Matches[1] }   # a Store app: "B9ECED6F.ArmouryCrate_6.7.6.0_x64__..."
+    $Id
+}
+function Get-SrumEnergy([string]$Path, [double]$LimitSec = 40) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $apps = @{}; $spans = @{}; $pkgE = 0.0; $pkgMs = 0.0; $total = 0.0; $from = ''; $to = ''; $cut = $false; $n = 0
+    $rd = New-Object IO.StreamReader $Path
+    try {
+        $h = @(([string]$rd.ReadLine()).Trim([char]0xFEFF, ' ') -split '\s*,\s*')
+        $iA = [array]::IndexOf($h, 'AppId'); $iT = [array]::IndexOf($h, 'TimeStamp'); $iM = [array]::IndexOf($h, 'TimeInMSec'); $iE = [array]::IndexOf($h, 'TotalEnergyConsumption')
+        if ($iA -ne 0 -or $iT -lt 0 -or $iM -lt 0 -or $iE -lt 0) { return $null }
+        while ($null -ne ($line = $rd.ReadLine())) {
+            if ((++$n % 500) -eq 0 -and $timer.Elapsed.TotalSeconds -ge $LimitSec) { $cut = $true; break }
+            $p = $line.Split(',')
+            $x = $p.Length - $h.Count                       # a comma inside the name of the program
+            if ($x -lt 0) { continue }
+            $id = if ($x) { ($p[0..$x] -join ',').Trim() } else { $p[0].Trim() }
+            $t = $p[$iT + $x].Trim()
+            if ($t.Length -lt 16) { continue }
+            try { $ms = [double]$p[$iM + $x]; $e = [double]$p[$iE + $x] } catch { continue }
+            if (-not $spans.ContainsKey($t) -or $spans[$t] -lt $ms) { $spans[$t] = $ms }
+            if ($id.StartsWith('EMI_')) { if ($id -match '^EMI_RAPL_Package\d+_PKG$') { $pkgE += $e; $pkgMs += $ms }; continue }
+            if (-not $from -or [string]::CompareOrdinal($t, $from) -lt 0) { $from = $t }
+            if ([string]::CompareOrdinal($t, $to) -gt 0) { $to = $t }
+            $total += $e
+            $a = $apps[$id]
+            if (-not $a) { $a = @{ E = 0.0; T = @{}; Last = '' }; $apps[$id] = $a }
+            $a.E += $e
+            $a.T[$t] = [double]$a.T[$t] + $ms
+            if ($e -gt 0 -and [string]::CompareOrdinal($t, $a.Last) -gt 0) { $a.Last = $t }
+        }
+    } finally { $rd.Dispose() }
+    if ($total -le 0) { return $null }
+    $local = { param($s) if ($s) { try { [datetime]::SpecifyKind([datetime]::ParseExact($s.Substring(0, 16), 'yyyy-MM-ddTHH:mm', [Globalization.CultureInfo]::InvariantCulture), 'Utc').ToLocalTime() } catch { } } }
+    $rows = @(foreach ($id in $apps.Keys) {
+            $a = $apps[$id]
+            # a program has a row for the screen on and off, the mains and the battery: together not more than the interval
+            $ms = 0.0
+            foreach ($t in $a.T.Keys) { $ms += [math]::Min($a.T[$t], $spans[$t]) }
+            [pscustomobject]@{
+                Name = Get-SrumName $id; SharePct = $a.E / $total * 100; Wh = $a.E / 3.6e6; Hours = $ms / 3.6e6
+                AvgW = $(if ($ms -gt 0) { $a.E / $ms } else { 0 }); Last = (& $local $a.Last); Id = $id
+            }
+        })
+    [pscustomobject]@{
+        From = (& $local $from); To = (& $local $to); PkgW = $(if ($pkgMs -gt 0) { $pkgE / $pkgMs } else { $null })
+        PkgHours = $pkgMs / 3.6e6; Cut = $cut; Apps = @($rows | Sort-Object SharePct -Descending)
+    }
+}
+# "\Device\HarddiskVolume3\Users\..." -> "C:\Users\...": the drive that has this file, else the system one.
+function Resolve-DevicePath([string]$Id, [string[]]$Drives) {
+    if ($Id -notmatch '^\\Device\\HarddiskVolume\d+(\\.+)$') { return '' }
+    $rest = $Matches[1]
+    foreach ($d in $Drives) { if (Test-Path -LiteralPath ($d + $rest) -PathType Leaf -ErrorAction SilentlyContinue) { return $d + $rest } }
+    $Drives[0] + $rest
+}
+# Folders one well-known family of trojan miners makes in ProgramData; the sound driver of Realtek does not live there.
+$TrojanDirs = 'RealtekHD', 'ReaItekHD', 'WindowsTask', 'Windows Tasks Service'
+# Programs that should not be in that list: known miners, that family, and names of Windows' own processes outside the
+# Windows folder. One finding per kind: these programs work in groups.
+function Get-EnergyFindings($Apps, [string[]]$Drives) {
+    $dirRx = '^[A-Z]:\\ProgramData\\(' + (($TrojanDirs | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\\'
+    $hits = @(foreach ($a in $Apps) {
+            if ($a.Id -notmatch '^\\Device\\') { continue }
+            $p = Resolve-DevicePath $a.Id $Drives
+            if (-not $p -or $p -match '^[A-Z]:\\(\$WINDOWS\.~BT|Windows\.old)\\') { continue }
+            $kind = ''
+            if ($p -match $MinerRx -or $p -match $dirRx) { $kind = 'miner' }
+            elseif ($SysProcDirs.ContainsKey($a.Name.ToLower())) {
+                $exp = $SysProcDirs[$a.Name.ToLower()]
+                $rel = if ($p -match '^[A-Z]:\\Windows\\(.*?)\\?[^\\]+$') { $Matches[1] } else { $null }
+                if ($null -eq $rel -or $(if ($exp -eq '') { $rel -ne '' } else { $rel -notmatch "^($exp)$" })) { $kind = 'fake' }
+            }
+            if ($kind) { [pscustomobject]@{ Kind = $kind; Path = $p; App = $a } }
+        })
+    foreach ($g in @($hits | Group-Object Kind)) {
+        $as = @($g.Group | ForEach-Object { $_.App })
+        [pscustomobject]@{
+            Kind     = $g.Name
+            Folders  = @($g.Group | ForEach-Object { Split-Path $_.Path -Parent } | Sort-Object -Unique)
+            Names    = @($as | Sort-Object SharePct -Descending | ForEach-Object { $_.Name } | Select-Object -Unique)
+            Files    = @($g.Group | Where-Object { Test-Path -LiteralPath $_.Path -PathType Leaf -ErrorAction SilentlyContinue } | ForEach-Object { $_.Path })
+            SharePct = ($as | Measure-Object SharePct -Sum).Sum
+            Hours    = ($as | Measure-Object Hours -Maximum).Maximum
+            Wh       = ($as | Measure-Object Wh -Sum).Sum
+            Last     = @($as | Where-Object { $_.Last } | Sort-Object Last)[-1].Last
+        }
+    }
+}
+# The same finding in words: for the list of security findings and for the conclusions.
+function Get-EnergyFindingText($F, [double]$Days) {
+    $w = if ($F.Hours -gt 0) { $F.Wh / $F.Hours } else { 0 }
+    $t = 'За {0} дн. це {1}% енергії всіх програм, {2} год роботи, у середньому {3} Вт; востаннє працювало {4}. Програми: {5}.' -f (Num $Days 0), (Num $F.SharePct 0), (Num $F.Hours 0), (Num $w 0), (Format-When $F.Last), (@($F.Names | Select-Object -First 6) -join ', ')
+    $t + $(if (@($F.Files).Count) { ' Файли досі на диску.' } else { ' Самих файлів уже немає: схоже, це прибрали.' })
+}
+
 # ------------------------------------------------------------------ 9. powercfg reports
 if ($IsAdmin -and -not $SkipEnergy -and -not $StopAll) {
     Step 'powercfg /energy: 60 с запису, не чіпайте ноутбук'
@@ -1995,6 +2320,30 @@ if ($IsAdmin) {
     Step 'Історія енергоспоживання програм (SRUM) і звіт про сон'
     $null = Invoke-Native 'powercfg' @('/srumutil', '/output', (Join-Path $Run 'srum-energy.csv'), '/csv')
     $null = Invoke-Native 'powercfg' @('/sleepstudy', '/output', (Join-Path $Run 'sleepstudy.html'))
+}
+$Srum = $null; $EnergyBad = @(); $SrumDays = 0
+$srumFile = Join-Path $Run 'srum-energy.csv'
+if (Test-Path -LiteralPath $srumFile) {
+    try {
+        $Srum = Get-SrumEnergy $srumFile
+        if ($Srum) {
+            $SrumDays = [math]::Max(1, [math]::Round(($Srum.To - $Srum.From).TotalDays))
+            $srumDrives = @($env:SystemDrive) + @($Vols | Where-Object { "$($_.DriveType)" -eq 'Fixed' -and "$($_.DriveLetter):" -ne $env:SystemDrive } | ForEach-Object { "$($_.DriveLetter):" })
+            Save-Csv @($Srum.Apps | Select-Object Name, @{ n = 'SharePct'; e = { Num $_.SharePct 2 } }, @{ n = 'EnergyWh'; e = { Num $_.Wh 3 } }, @{ n = 'Hours'; e = { Num $_.Hours 1 } }, @{ n = 'AvgW'; e = { Num $_.AvgW 2 } }, @{ n = 'LastUsed'; e = { Format-When $_.Last } }, @{ n = 'Path'; e = { $_.Id } }) 'energy_by_program.csv'
+            $EnergyBad = @(Get-EnergyFindings $Srum.Apps $srumDrives)
+            foreach ($f in $EnergyBad) {
+                Add-Sec $(if (@($f.Files).Count) { 'high' } else { 'review' }) 'Енергія програм' ('{0}: {1}' -f $(if ($f.Kind -eq 'miner') { 'Майнер' } else { 'Назва системної програми в чужій папці' }), ($f.Folders -join ', ')) (Get-EnergyFindingText $f $SrumDays)
+            }
+            # something unsigned from a user folder that used a large part
+            foreach ($a in @($Srum.Apps | Where-Object { $_.SharePct -ge 10 -and $_.Id -match '^\\Device\\' })) {
+                $p = Resolve-DevicePath $a.Id $srumDrives
+                if ($p -notmatch $UserWritableRx -or @($EnergyBad | Where-Object { $_.Folders -contains (Split-Path $p -Parent) }).Count) { continue }
+                $sig = Get-Sig $p
+                if ($sig.Status -ne 'Valid' -and $sig.Status -ne 'Missing') { Add-Sec 'review' 'Енергія програм' $p ('За {0} дн. витратила {1}% енергії всіх програм, {2} год роботи. Програма {3}. Якщо ви її не знаєте, перевірте.' -f $SrumDays, (Num $a.SharePct 0), (Num $a.Hours 0), (Get-SigText $sig.Status)) }
+            }
+            if ($Srum.Cut) { $Notes.Add('Історію енергії програм (srum-energy.csv) прочитано не до кінця: файл завеликий') }
+        } else { $Notes.Add('Історія енергії програм (srum-energy.csv) порожня або має невідомий вигляд') }
+    } catch { $Notes.Add('Історія енергії програм: ' + $_.Exception.Message) }
 }
 
 # ------------------------------------------------------------------ 9b. Microsoft Defender quick scan
@@ -2111,6 +2460,40 @@ function Get-LkeText($Reports) {
         '{0} x{1}{2}' -f $_.Name, $_.Count, $(if ($what) { " ($what)" } else { '' })
     }) -join ', '
 }
+# Errors of the graphics driver, one row per driver.
+function Get-DriverErrorGroups($Events) {
+    foreach ($g in @(@($Events) | Where-Object { $_ } | Group-Object ProviderName | Sort-Object Count -Descending)) {
+        $ev = @($g.Group | Sort-Object TimeCreated)
+        [pscustomobject]@{
+            Driver = $g.Name
+            Maker  = $(if ($g.Name -match '^nv') { 'NVIDIA' } elseif ($g.Name -match '^amd') { 'AMD' } else { 'Intel' })
+            Count  = $ev.Count
+            Days   = @($ev | Group-Object { $_.TimeCreated.Date }).Count
+            Last   = $ev[-1].TimeCreated
+            Ids    = (@($ev | Group-Object Id | Sort-Object Count -Descending | Select-Object -First 4 | ForEach-Object { '{0} ×{1}' -f $_.Name, $_.Count }) -join ', ')
+        }
+    }
+}
+function Format-DriverErrors($G, [int]$Days) { '{0} ({1}): {2} за {3} дн. (днів із помилками: {4}), востаннє {5}; події {6}' -f $G.Maker, $G.Driver, $G.Count, $Days, $G.Days, (Format-When $G.Last), $G.Ids }
+# Programs that crash again and again. $Services: Win32_Service, to say which service it is.
+function Get-RepeatCrashes($Events, $Services, [int]$Min = 10) {
+    foreach ($g in @(@($Events) | Where-Object { $_ } | Group-Object { Get-AppEvName $_ } | Where-Object { $_.Count -ge $Min } | Sort-Object Count -Descending)) {
+        $ev = @($g.Group | Sort-Object TimeCreated)
+        $path = if ($ev[-1].Properties.Count -gt 10) { [string]$ev[-1].Properties[10].Value } else { '' }
+        $svc = @($Services | Where-Object { $_ -and $g.Name -match '\.' -and ([string]$_.PathName).IndexOf('\' + $g.Name, [StringComparison]::OrdinalIgnoreCase) -ge 0 })[0]
+        [pscustomobject]@{
+            Name    = $g.Name
+            Count   = $ev.Count
+            Days    = @($ev | Group-Object { $_.TimeCreated.Date }).Count
+            DayMax  = [int](@($ev | Group-Object { $_.TimeCreated.Date } | Measure-Object Count -Maximum)[0].Maximum)
+            Last    = $ev[-1].TimeCreated
+            Path    = $path
+            Service = $(if ($svc) { [string]$svc.DisplayName } else { '' })
+        }
+    }
+}
+$GpuErrors = @(Get-DriverErrorGroups $EvGpu)
+$CrashLoops = @(Get-RepeatCrashes $crashes $Services)
 $liveKeAll  = @(Get-LiveKernelReports $EvWer)
 $liveKe     = @($liveKeAll | Where-Object { $_.When -ge $Since })
 $liveKeOld  = @($liveKeAll | Where-Object { $_.When -lt $Since })
@@ -2157,6 +2540,43 @@ $Flags = New-Object System.Collections.Generic.List[string]
 function Flag([string]$Text) { $Flags.Add('[!] ' + $Text) }
 function Info([string]$Text) { $Flags.Add('[i] ' + $Text) }
 function Get-ColStat($R, [string]$Name) { Get-Stat (@($R) | ForEach-Object { $_.$Name }) }
+
+# --- a slow clock under load: heat or a power limit. Cleaning helps only against heat, so the two must not be mixed up.
+# Power modes that hold the processor back on purpose, in the words the user sees. $Plan: "powercfg /getactivescheme".
+function Get-QuietModes([string]$Plan, $OverlayAc, $OverlayDc, [string]$Power, $MakerMode) {
+    if ($Power -eq 'battery') { 'робота від батареї' }
+    $name = if ($Plan -match '\((.+)\)\s*\*?\s*$') { $Matches[1].Trim() } else { '' }
+    if ($Plan -match 'a1841308-3541-4fab-bc81-f71556f20b4a' -or $name -match 'silent|quiet|whisper|power ?sav|energy ?sav|battery|\beco|тих(а|ий|о)|економ|ощадж|экономия|энергосбер') {
+        'схема живлення «{0}»' -f $(if ($name) { $name } else { 'Економія енергії' })
+    }
+    if ([string]$(if ($Power -eq 'battery') { $OverlayDc } else { $OverlayAc }) -eq '961cc777-2547-4f9d-8174-7d86181b8a7a') { 'режим живлення Windows «Найкраща енергоефективність»' }
+    if ($null -ne $MakerMode -and [int]$MakerMode -eq 1) { 'тихий режим ноутбука (Fn+Q)' }
+}
+# 'heat': the processor is near its own limit or was slowed down to cool off; 'power': it is far from the limit all the
+# time, so only a power budget holds it; '': the temperature is not known, or the power went down during the load while
+# the processor was cool (the end of the short boost, or a hot case: this can not be told apart).
+# $W0, $W1: watts at the start and at the end of the load.
+function Get-ThrottleCause($Temp, $Lim, $PassiveMin, $W0, $W1, [bool]$Quiet) {
+    if ($null -ne $PassiveMin -and $PassiveMin -lt 100) { return 'heat' }
+    if ($null -eq $Temp) { return '' }
+    if ($Temp -ge $Lim.Warm) { return 'heat' }
+    if ($Temp -gt $Lim.Warm - 20) { return '' }
+    if ($Quiet -or $null -eq $W0 -or $null -eq $W1 -or $W1 -ge 0.75 * $W0) { return 'power' }
+    ''
+}
+# What to say after "the clock is low": for 'power' that it is not heat, what holds it, and what to do about it.
+function Get-PowerLimitText($Temp, $Watts, [string[]]$Quiet, [string]$ModeHelp) {
+    $q = @($Quiet | Where-Object { $_ })
+    $t = 'Це не перегрів: процесор мав щонайбільше {0} °C. Його стримує обмеження потужності{1}' -f (Num $Temp 0), $(if ($null -ne $Watts) { ' ({0} Вт)' -f (Num $Watts 0) } else { '' })
+    $t += if ($q.Count) { ', бо зараз увімкнено: {0}.' -f ($q -join ', ') } else { ': так буває через тихий чи ощадливий режим у програмі виробника, слабку або не рідну зарядку.' }
+    $t += ' Чистка й термопаста тут не допоможуть.'
+    $t + $(if ($q.Count -eq 1 -and $q[0] -eq 'робота від батареї') { ' Підʼєднайте зарядку й повторіть перевірку.' }
+        else { ' Увімкніть режим продуктивності й повторіть перевірку.' + $(if ($ModeHelp) { ' Де це: {0}.' -f $ModeHelp } else { '' }) })
+}
+$ModeHelp = ''
+if ($SharedOk) { try { $ModeHelp = [string](Get-LaptopHelp (Get-LaptopId)).Modes } catch { } }
+$MakerMode = if ($Maker) { $Maker.Mode } else { $null }
+$StressCause = ''   # why the clock was low in the stress test
 
 # --- stress test: does the cooling hold the clock under full load, does the RAM hold its data when hot
 $StressLines = New-Object System.Collections.Generic.List[string]
@@ -2210,6 +2630,12 @@ if ($StressRows.Count -ge 4) {
     $thS = @(Get-Events @{ LogName = 'Microsoft-Windows-Kernel-Power/Thermal-Operational'; StartTime = $si.Start } 100)
     $StressLines.Add(('Подій від початку тесту: обмеження частоти прошивкою (Kernel-Processor-Power 37) {0}, у тепловому журналі {1}' -f $kppS.Count, $thS.Count))
 
+    $stC = Get-ColStat $StressRows 'CpuC'
+    $stTemp = if ($stC) { $stC.Max } elseif ($tzReal -and $lT) { (Get-ColStat $StressRows 'TzMaxC').Max } else { $null }
+    $stPas = Get-ColStat $StressRows 'TzPassiveMin'
+    $stQuiet = @(Get-QuietModes $ActiveScheme $Overlay.ActiveOverlayAcPowerScheme $Overlay.ActiveOverlayDcPowerScheme $StressCfg.Power $MakerMode)
+    $StressCause = Get-ThrottleCause $stTemp $Lim $(if ($stPas) { $stPas.Min } else { $null }) $(if ($eK) { $eK.Avg } else { $null }) $(if ($lK) { $lK.Avg } else { $null }) ([bool]$stQuiet.Count)
+    $powerText = if ($StressCause -eq 'power') { Get-PowerLimitText $stTemp $(if ($lK) { $lK.Avg } else { $null }) $stQuiet $ModeHelp } else { '' }
     $loadOk = -not ($lC -and $lC.Avg -lt 85)
     if ($dur -lt 120) {
         Info ('Стрес-тест тривав лише {0} хв: замало, щоб судити про тротлінг (треба щонайменше 2 хв, типово 8).' -f $mins)
@@ -2218,12 +2644,14 @@ if ($StressRows.Count -ge 4) {
     } else {
         if ($lP) {
             $txt = 'після {0} хв повного навантаження процесор працював на {1} МГц, це {2}% від базової частоти (перші 30 с: {3} МГц, {4}%)' -f $mins, (S $lF Avg), (S $lP Avg), (S $eF Avg), (S $eP Avg)
-            if ($lP.Avg -lt 75) { Flag ('Стрес-тест: ' + $txt + '. Сильний тротлінг: ноутбук не тримає навіть базову частоту. Звичні причини: пил у радіаторі, висохла термопаста, слабкий вентилятор; або обмеження живлення (слабка зарядка, режим економії батареї).') }
+            if ($lP.Avg -lt 95 -and $powerText) { Flag ('Стрес-тест: ' + $txt + '. ' + $powerText) }
+            elseif ($lP.Avg -lt 75) { Flag ('Стрес-тест: ' + $txt + '. Сильний тротлінг: ноутбук не тримає навіть базову частоту. Звичні причини: пил у радіаторі, висохла термопаста, слабкий вентилятор; або обмеження живлення (слабка зарядка, режим економії батареї).') }
             elseif ($lP.Avg -lt 95) { Flag ('Стрес-тест: ' + $txt + '. Помірний тротлінг: під тривалим навантаженням частота нижча за базову.') }
             else { Info ('Стрес-тест: ' + $txt + '. Охолодження тримає базову частоту або вищу.') }
         }
         if ($null -ne $drop) {
-            if ($drop -ge 45) { Flag ('Стрес-тест: швидкість роботи впала на {0}% від перших 30 с. Справний ноутбук втрачає до ~25-30%, коли закінчується короткий розгін; таке падіння означає тротлінг.' -f (Num $drop 0)) }
+            if ($drop -ge 45 -and $powerText) { Info ('Стрес-тест: швидкість роботи впала на {0}% від перших 30 с, хоча процесор не гарячий: закінчився короткий розгін, далі діє обмеження потужності.' -f (Num $drop 0)) }
+            elseif ($drop -ge 45) { Flag ('Стрес-тест: швидкість роботи впала на {0}% від перших 30 с. Справний ноутбук втрачає до ~25-30%, коли закінчується короткий розгін; таке падіння означає тротлінг.' -f (Num $drop 0)) }
             elseif ($drop -ge 5) { Info ('Стрес-тест: швидкість роботи впала на {0}% від перших 30 с (до ~25-30% це нормальний кінець короткого розгону).' -f (Num $drop 0)) }
             else { Info 'Стрес-тест: швидкість роботи трималась рівно від перших 30 с до кінця.' }
         }
@@ -2243,6 +2671,7 @@ elseif ($PhaseInfo['stress']) { Info 'Стрес-тест був закорот�
 # --- maintenance (dust, thermal paste, fan) from the stress test: heat per watt against the quiet part of the
 # observation, the spread between cores, the fan (Get-CoolingAdvice in mailer.ps1, the same as the daily report)
 $MaintLines = New-Object System.Collections.Generic.List[string]
+$CoolingOk = $false   # the test showed that the cooling is fine: no general "clean it, it is old" advice then
 if ($StressRows.Count -ge 4 -and (Get-Command Get-CoolingAdvice -ErrorAction SilentlyContinue)) {
     try {
         $obsAll = @($AllRows | Where-Object { $_.Phase -eq 'observe' -and $_.CpuPct -ne '' })
@@ -2261,11 +2690,15 @@ if ($StressRows.Count -ge 4 -and (Get-Command Get-CoolingAdvice -ErrorAction Sil
         if ($fs) { $mt.Fan = $fs.Avg }
         $adv = Get-CoolingAdvice @($mt)
         foreach ($x in $adv.Lines) { $MaintLines.Add($x) }
-        if ($adv.Actions.Count) {
+        if ($StressCause -eq 'power' -and $loadOk -and $lP -and $lP.Avg -lt 95) {
+            # held back by a power limit: the cooling was tried on a part of the heat only, and in a quiet mode the fan is slow
+            $CoolingOk = $true
+            $MaintLines.Add(('Перегріву немає: під повним навантаженням процесор мав щонайбільше {0} °C. Але охолодження перевірено лише на {1} Вт, бо процесор стримувало обмеження потужності. Чистити зараз немає потреби; щоб знати напевно, повторіть перевірку в режимі продуктивності.' -f (Num $stTemp 0), (S $lK Avg)))
+        } elseif ($adv.Actions.Count) {
             $MaintLines.Add('Що зробити:')
             foreach ($x in $adv.Actions) { $MaintLines.Add('  → ' + $x) }
             Flag ('Обслуговування: ' + ($adv.Actions -join ' ') + ' Чому — у розділі «Обслуговування».')
-        } elseif ($adv.Ok) { $MaintLines.Add('Охолодження в нормі: чистити чи міняти термопасту зараз не потрібно.') }
+        } elseif ($adv.Ok) { $CoolingOk = $true; $MaintLines.Add('Охолодження в нормі: чистити чи міняти термопасту зараз не потрібно.') }
     } catch { $Notes.Add('Порада щодо обслуговування: ' + $_.Exception.Message) }
 }
 
@@ -2308,8 +2741,27 @@ if ($EvMemDiag.Count) {
 if ("$($bios.SMBIOSBIOSVersion)" -match '^R1C') { Info ('BIOS {0} (ThinkPad T14s / X13 Gen 1 AMD). Порівняйте з найновішою на сторінці Lenovo ds544980 (не ds544146, та для Intel); оновлюйте лише пакетом Lenovo і на зарядці.' -f $bios.SMBIOSBIOSVersion) }
 
 if ($kpp37.Count) { Flag ('За {1} дн. прошивка обмежувала частоту процесора (Kernel-Processor-Power 37, разів: {0}), востаннє {2}. Так буває при перегріві або обмеженні живлення (слабка чи не рідна зарядка, зношена батарея).' -f $kpp37.Count, $EventDays, (Get-LastTime $kpp37)) }
-if ($nSlowBusy) { Flag ('Під навантаженням (від 40%) процесор працював нижче 60% базової частоти в {0} з {1} замірів: тротлінг (перегрів, PROCHOT чи обмеження живлення).' -f $nSlowBusy, $N) }
-if ($nLowClk) { Flag ('Частота процесора під навантаженням падала нижче 1000 МГц у {0} замірах (мінімум {1} МГц): жорсткий тротлінг, на такій швидкості система ніби зависає.' -f $nLowClk, (S $sFreq Min)) }
+# the hottest the processor was in these samples: its sensor, or an ACPI zone that really moves
+function Get-RowsTemp($R, $Zone) {
+    $c = Get-ColStat $R 'CpuC'
+    if ($c) { return $c.Max }
+    if ($Zone -and ($Zone.Max - $Zone.Min) -ge 3) { $z = Get-ColStat $R 'TzMaxC'; if ($z) { return $z.Max } }
+    $null
+}
+if ($nSlowBusy) {
+    $sbT = Get-RowsTemp @($Rows | Where-Object { $_.CpuPct -ne '' -and $_.PerfPct -ne '' -and [double]$_.CpuPct -ge 40 -and [double]$_.PerfPct -lt 60 }) $sTz
+    $sbWhy = switch (Get-ThrottleCause $sbT $Lim $(if ($sPas) { $sPas.Min } else { $null }) $null $null $false) {
+        'heat' { 'тротлінг від перегріву' + $(if ($null -ne $sbT) { ' (процесор мав до {0} °C)' -f (Num $sbT 0) } else { '' }) }
+        'power' { 'процесор тоді мав щонайбільше {0} °C, тож це не перегрів, а обмеження потужності (режим живлення, зарядка чи батарея)' -f (Num $sbT 0) }
+        default { 'тротлінг (перегрів, PROCHOT чи обмеження живлення)' }
+    }
+    Flag ('Під навантаженням (від 40%) процесор працював нижче 60% базової частоти в {0} з {1} замірів: {2}.' -f $nSlowBusy, $N, $sbWhy)
+}
+if ($nLowClk) {
+    $lcT = Get-RowsTemp @($Rows | Where-Object { $_.CpuPct -ne '' -and $_.FreqMHz -ne '' -and [double]$_.CpuPct -ge 25 -and [double]$_.FreqMHz -gt 0 -and [double]$_.FreqMHz -lt 1000 }) $sTz
+    $lcCool = (Get-ThrottleCause $lcT $Lim $(if ($sPas) { $sPas.Min } else { $null }) $null $null $false) -eq 'power'
+    Flag ('Частота процесора під навантаженням падала нижче 1000 МГц у {0} замірах (мінімум {1} МГц): {2}, на такій швидкості система ніби зависає.' -f $nLowClk, (S $sFreq Min), $(if ($lcCool) { 'це не перегрів (щонайбільше {0} °C), а обмеження потужності' -f (Num $lcT 0) } else { 'жорсткий тротлінг' }))
+}
 if ($nLimited) { Flag ('Windows повідомляла про обмеження продуктивності процесора (<100%) у {0} замірах (мінімум {1}%). Див. LimitFlags у samples.csv.' -f $nLimited, (S $sLim Min)) }
 if ($nPassive) { Flag ('Пасивне охолодження ACPI гальмувало процесор (обмеження зони <100%) у {0} замірах (мінімум {1}%).' -f $nPassive, (S $sPas Min)) }
 if ($nReason) { Flag ('Температурна зона повідомляла причини тротлінгу в {0} замірах.' -f $nReason) }
@@ -2318,6 +2770,17 @@ elseif ($sTz -and $sTz.Max -ge $Lim.Warm - 10) { Info ('Температурна
 if ($sTz -and ($sTz.Max - $sTz.Min) -lt 1 -and $sTz.Max -lt 50) { if (-not $sCpuC) { Info ('Температурна зона ACPI весь час показує {0} °C: найімовірніше, це не справжній датчик процесора. Судіть за частотою, потужністю й подіями або встановіть датчики (вкладка «Фоновий моніторинг»), щоб бачити справжню температуру.' -f (S $sTz Max 1)) } }
 if (-not $sTz) { Info 'Температурних зон ACPI на цьому ноутбуці немає.' }
 if ($sCpu -and $sCpu.Avg -ge 25) { Flag ('Середнє навантаження процесора {0}%: щось постійно його вантажить, див. головні процеси.' -f (S $sCpu Avg)) }
+foreach ($f in $EnergyBad) {
+    Flag ('{0} ({1}). {2} {3}' -f $(if ($f.Kind -eq 'miner') { 'На ноутбуці працював майнер' } else { 'Працювало щось підозріле: програма з назвою системної, але не з папки Windows' }), ($f.Folders -join ', '), (Get-EnergyFindingText $f $SrumDays),
+        $(if (@($f.Files).Count) { 'Що робити — у розділі «Що робити далі».' } else { 'Якщо ви ще не змінювали паролів, зробіть це з іншого пристрою.' }))
+}
+if ($Srum) {
+    # one program in several versions (each has its own folder) is one program here
+    $badNames = @($EnergyBad | ForEach-Object { $_.Names })
+    $top = @($Srum.Apps | Where-Object { $_.Name -notmatch '^(Unknown|System|System Interrupts|Registry)$' -and $badNames -notcontains $_.Name } | Group-Object Name | ForEach-Object { [pscustomobject]@{ Name = $_.Name; SharePct = ($_.Group | Measure-Object SharePct -Sum).Sum } } |
+            Where-Object { $_.SharePct -ge 3 } | Sort-Object SharePct -Descending | Select-Object -First 5)
+    if ($top.Count) { Info ('Найбільше енергії за {0} дн. витратили: {1}. Повний список — у розділі «Енергія програм».' -f $SrumDays, (($top | ForEach-Object { '{0} {1}%' -f $_.Name, (Num $_.SharePct 0) }) -join ', ')) }
+}
 if ($sRq -and $sRq.Avg -ge $NLogical) { Flag ('Черга процесора в середньому {0} (не менше {1} логічних ядер): потоки чекають на процесор.' -f (S $sRq Avg 1), $NLogical) }
 if ($sDpc -and $sInt -and (($sDpc.Avg + $sInt.Avg) -ge 3 -or $sDpc.Max -ge 10 -or $sInt.Max -ge 10)) { Flag ('Багато часу на DPC і переривання (у середньому {0}%/{1}%, максимум {2}%/{3}%): якийсь драйвер працює неправильно (часто мережа, звук, ACPI, диск чи відео).' -f (S $sDpc Avg 1), (S $sInt Avg 1), (S $sDpc Max 1), (S $sInt Max 1)) }
 if ($nDiskSat -ge [math]::Max(3, $N * 0.1)) { Flag ('Диск був зайнятий на 90%+ у {0} з {1} замірів.' -f $nDiskSat, $N) }
@@ -2364,7 +2827,7 @@ if ($Overlay -and ([string]$Overlay.ActiveOverlayAcPowerScheme).ToLower() -eq 'd
 if ($Uptime -and $Uptime.TotalDays -ge 7) { Info ('Без перезапуску {0}. Коли ввімкнено швидкий запуск, «Завершити роботу» не перезапускає Windows; «Перезавантажити» прибирає витоки памʼяті й завислі драйвери.' -f $UptimeText) }
 if ($BattDesign -and $BattFull) {
     $wear = 1 - $BattFull / $BattDesign
-    $btxt = 'Батарея тримає {0}% заводської ємності ({1} з {2} мВт·год, циклів {3}).' -f [int]((1 - $wear) * 100), $BattFull, $BattDesign, $BattCycles
+    $btxt = 'Батарея тримає {0}% заводської ємності ({1} з {2} мВт·год{3}).' -f [int]((1 - $wear) * 100), $BattFull, $BattDesign, $(if ($BattCycles) { ", циклів $BattCycles" } else { '' })
     if ($wear -ge 0.4) { Flag $btxt } else { Info $btxt }
 }
 if ($Shutdowns.Count) {
@@ -2379,6 +2842,20 @@ if ($SharedOk) {
     }
 } elseif ($EvWhea.Count) { Flag ('Апаратні помилки WHEA: {0}, востаннє {1}.' -f $EvWhea.Count, (Get-LastTime $EvWhea)) }
 if ($tdr.Count) { Flag ('Перезапуски відеодрайвера (4101): {0}, востаннє {1}.' -f $tdr.Count, (Get-LastTime $tdr)) }
+foreach ($g in $GpuErrors) {
+    $gt = 'Помилки відеодрайвера ' + (Format-DriverErrors $g $EventDays) + '.'
+    if ($g.Count -lt 10) { Info $gt; continue }
+    # a miner loads the graphics chip day and night
+    $mn = @($EnergyBad | Where-Object { $_.Kind -eq 'miner' -and $_.Last })[0]
+    if ($mn -and $g.Last -le $mn.Last.AddHours(1)) { $gt += ' Останні помилки були, поки працював майнер, тож, можливо, їх спричиняв він. Простежте, чи зʼявляться нові.' }
+    Flag ($gt + ' Через них екран блимає чи гасне, ігри вилітають, а ноутбук зависає. Встановіть свіжий відеодрайвер начисто (в установнику «чиста установка») і вимкніть розгін відеоядра, якщо він є. Якщо помилки не зникнуть, перевірте саму відеокарту: так буває від перегріву чи несправності.')
+}
+foreach ($c in @($CrashLoops | Select-Object -First 3)) {
+    $ct = 'Програма {0}{1} аварійно завершилась {2} разів за {3} дн. (за один день до {4}), востаннє {5}.' -f $c.Name, $(if ($c.Service) { ' (служба «{0}»)' -f $c.Service } else { '' }), $c.Count, $EventDays, $c.DayMax, (Format-When $c.Last)
+    if ($c.Path -match '^[A-Z]:\\' -and -not (Test-Path -LiteralPath $c.Path -ErrorAction SilentlyContinue)) { Info ($ct + ' Цієї програми вже немає.') }
+    elseif ($c.Count -ge 50 -or $c.DayMax -ge 20) { Flag ($ct + ' Вона раз у раз падає й запускається знову, а це зайве навантаження. Оновіть її або видаліть, якщо вона вам не потрібна.') }
+    else { Info ($ct + ' Оновіть або перевстановіть її, якщо це заважає.') }
+}
 if ($liveKe.Count) {
     $lkVideo = @($liveKe | Where-Object { $_.Code -in '117', '141' }).Count
     $lkText = 'Звіти про зависання драйверів (LiveKernelEvent: драйвер перестав відповідати, і Windows його перезапустила): {0} за {1} дн., востаннє {2}: {3}.' -f $liveKe.Count, $EventDays, (($liveKe | Sort-Object When | Select-Object -Last 1).When).ToString('yyyy-MM-dd HH:mm'), (Get-LkeText $liveKe)
@@ -2447,18 +2924,22 @@ function Get-SecHistory([string[]]$Dirs, [string]$Pc, [string]$Skip, [int]$Max =
 function Compare-SecRuns($Now, $History) {
     $hist = @($History | Where-Object { $_ })
     if (-not $hist.Count) { return $null }
-    $traces = 'Знахідка Defender', 'Кеш DNS', 'Запускався раніше (Prefetch)', 'Історія PowerShell', 'Історія Win+R'
+    $traces = 'Знахідка Defender', 'Енергія програм', 'Кеш DNS', 'Запускався раніше (Prefetch)', 'Історія PowerShell', 'Історія Win+R'
     $cur = Get-SecIndex $Now; $prev = Get-SecIndex $hist[0].Rows
     $older = @{}
     foreach ($h in @($hist | Select-Object -Skip 1)) { foreach ($k in (Get-SecIndex $h.Rows).Keys) { $older[$k] = 1 } }
     $fresh = @(foreach ($k in $SecNewIn.Keys) { if ($k -gt $hist[0].Rev) { $SecNewIn[$k] } })
     $res = [pscustomobject]@{ Time = $hist[0].Time; Gone = @(); Back = @(); New = @(); Unchecked = @(); Same = @() }
-    foreach ($k in $prev.Keys) { if (-not $cur.ContainsKey($k) -and $prev[$k].Category -notin $traces) { $res.Gone += $prev[$k] } }
+    # Before list 3 an entry without its file was called "unsigned" and every file of a hidden old profile had its own
+    # row: those rows did not go anywhere, they are only told in another way now.
+    $retold = { param($r) $hist[0].Rev -lt 3 -and ([string]$r.Detail -match '\(Missing\)' -or ($r.Category -eq 'Прихована програма' -and @($cur.Values | Where-Object { $_.Item -like '*(кілька файлів)' -and ([string]$r.Item).StartsWith(([string]$_.Item -replace ' \(кілька файлів\)$', '\'), [StringComparison]::OrdinalIgnoreCase) }).Count)) }
+    foreach ($k in $prev.Keys) { if (-not $cur.ContainsKey($k) -and $prev[$k].Category -notin $traces -and -not (& $retold $prev[$k])) { $res.Gone += $prev[$k] } }
     foreach ($k in $cur.Keys) {
         $x = $cur[$k]
         if ($prev.ContainsKey($k)) { if ($x.Category -notin $traces) { $res.Same += $x } }
         elseif ($older.ContainsKey($k) -and $x.Category -notin $traces) { $res.Back += $x }
         elseif ($x.Category -in $fresh) { $res.Unchecked += $x }
+        elseif ($hist[0].Rev -lt 3 -and $x.Item -like '*(кілька файлів)') { $res.Same += $x }
         else { $res.New += $x }
     }
     $res
@@ -2471,6 +2952,7 @@ function Get-CleanSteps($Findings) {
     'Поки ноутбук не вичищено, не вводьте на ньому паролів і даних карток.'
     'Збережіть роботу й запустіть автономну перевірку Defender: Безпека Windows → Захист від вірусів і загроз → Параметри сканування → «Перевірка Microsoft Defender в автономному режимі». Ноутбук перезапуститься й перевірить диск ще до запуску Windows, приблизно 15 хвилин. Якщо такого пункту немає, бо стоїть інший антивірус, запустіть повну перевірку ним.'
     if (@($cats | Where-Object { $_ -in 'Заборона запуску', 'Закрита папка', 'Блокування антивіруса', 'Політика', 'Підміна запуску (IFEO)' }).Count) { 'Антивірус може не встановлюватися чи одразу закриватися: його блокують (див. знахідки). Автономна перевірка працює, коли троян ще не запущено, тому починайте з неї.' }
+    if (@($cats | Where-Object { $_ -eq 'Розширення браузера' }).Count) { 'Видаліть підозрілі розширення: у браузері відкрийте chrome://extensions (в Edge — edge://extensions). Поки цього не зроблено, не вводьте паролів у цьому браузері.' }
     if (@($cats | Where-Object { $_ -eq 'Чужий доступ' }).Count) { 'Є ознаки, що на ноутбук може заходити хтось інший. Відключіть його від інтернету, доки не приберете чужих користувачів і програми віддаленого керування.' }
     'З іншого пристрою, наприклад телефона, змініть паролі: спершу пошту, потім банк, соцмережі та ігри. Вийдіть у них з усіх сеансів і ввімкніть двоетапний вхід: троян міг забрати паролі, збережені в браузері.'
     'Після чищення запустіть цю перевірку ще раз. Розділ «Порівняння з попередньою перевіркою» покаже, що зникло, а що повернулося.'
@@ -2533,9 +3015,10 @@ if ($SecDiff) {
     $L.Add(('Без змін: {0}' -f @($SecDiff.Same).Count))
     $L.Add('')
 }
-if (@($LenovoBios).Count) {
+$lnvBios = @($LenovoBios | Where-Object { $_ -match 'Thermal|Power|Perform|Fan|Cool|Speed|Turbo|Boost' })
+if ($lnvBios.Count) {
     $L.Add('=== Налаштування BIOS Lenovo щодо живлення й охолодження ===')
-    foreach ($x in @($LenovoBios | Where-Object { $_ -match 'Thermal|Power|Perform|Fan|Cool|Speed|Turbo|Boost' })) { $L.Add($x) }
+    foreach ($x in $lnvBios) { $L.Add($x) }
     $L.Add('')
 }
 if ($HpBios.Count) {
@@ -2557,7 +3040,7 @@ if ($MaintLines.Count) {
     $L.Add('')
 }
 if ($SharedOk) {
-    $lap = Get-LaptopLines (Get-LaptopId) $CpuText (Get-WindowsKind)
+    $lap = Get-LaptopLines (Get-LaptopId) $CpuText (Get-WindowsKind) -CoolingOk:$CoolingOk
     if (@($lap).Count) {
         $L.Add('=== Корисне для цього ноутбука ===')
         foreach ($x in $lap) { $L.Add($x) }
@@ -2584,7 +3067,7 @@ $L.Add(('Відеоядро        : найзавантаженіший блок
 $L.Add(('Відеоадаптери    : {0}' -f $(if ($GpuList.Count) { ($GpuList -replace '^integrated:', 'вбудоване:' -replace '^discrete:', 'дискретне:') -join '; ' } else { 'н/д' })))
 $L.Add(('Вбудоване відео  : у середньому {0}%  максимум {1}%' -f (S $sGpuI Avg), (S $sGpuI Max)))
 if ($GpuKinds.discrete) { $L.Add(('Дискретне відео  : у середньому {0}%  максимум {1}%; температура до {2} °C (видно лише, коли воно працює)' -f (S $sGpuD Avg), (S $sGpuD Max), (S $sGpuDC Max))) }
-$L.Add(('Розряд батареї   : у середньому {0} Вт  максимум {1} Вт (лише під час роботи від батареї)' -f (S $sDis Avg 1), (S $sDis Max 1)))
+if ($sDis) { $L.Add(('Розряд батареї   : у середньому {0} Вт  максимум {1} Вт (лише під час роботи від батареї)' -f (S $sDis Avg 1), (S $sDis Max 1))) }
 $L.Add(('Зависання        : проміжків > {1} с: {0} (найдовший {2} с); замір триває в середньому {3} мс, довших за 2 с: {4}' -f $Stalls.Count, $StallLimit, (S $sGap Max 1), (S $sColl Avg), $SlowColl.Count))
 $L.Add(('Активність       : робота (бездіяльність <60 с): замірів {0}, процесор у середньому {1}%, {2} Вт | простій (від {3} с): замірів {4}, процесор у середньому {5}%, {6} Вт' -f $ActiveRows.Count, (S $sCpuActive Avg), (S $sPkgActive Avg 1), $IdleThreshold, $IdleRows.Count, (S $sCpuIdle Avg), (S $sPkgIdle Avg 1)))
 if ($IdleTopText) { $L.Add(('Найбільше в простої: {0}' -f $IdleTopText)) }
@@ -2601,10 +3084,18 @@ $L.Add('=== Процеси за середнім навантаженням пр
 foreach ($p in ($TopAgg | Select-Object -First 15)) {
     $snapPath = ($ProcSnap | Where-Object { ([string]$_.Name -replace '\.exe$', '') -ieq $p.Name -and $_.Path } | Select-Object -First 1).Path
     $sigMark = ''
-    if ($snapPath) { $sg = Get-Sig $snapPath; if ($sg.Status -ne 'Valid') { $sigMark = " [підпис: $($sg.Status)]" } }
+    if ($snapPath) { $sg = Get-Sig $snapPath; if ($sg.Status -notin 'Valid', 'Missing') { $sigMark = ' [' + (Get-SigText $sg.Status) + ']' } }
     $L.Add(('{0,7}%  макс {1,6}%  диск/мережа {2,6} МБ/с  x{3,-3} {4,-28} {5}{6}' -f (Num $p.AvgCpu 2), (Num $p.MaxCpu 1), (Num $p.AvgIoMBs 2), $p.Instances, $p.Name, $p.Info, $sigMark))
 }
 $L.Add('')
+if ($Srum) {
+    $L.Add(('=== Енергія програм за {0} дн. (історія Windows, {1} - {2}): також ті, що зараз не працюють ===' -f $SrumDays, (Format-When $Srum.From), (Format-When $Srum.To)))
+    if ($null -ne $Srum.PkgW) { $L.Add(('Процесор у середньому споживав {0} Вт за {1} год роботи.' -f (Num $Srum.PkgW 1), (Num $Srum.PkgHours 0))) }
+    foreach ($a in @($Srum.Apps | Select-Object -First 12)) {
+        $L.Add(('{0,6}%  {1,6} год  {2,6} Вт  востаннє {3}  {4,-28} {5}' -f (Num $a.SharePct 1), (Num $a.Hours 1), (Num $a.AvgW 2), $(if ($a.Last) { Format-When $a.Last } else { 'н/д             ' }), $a.Name, $(if ($a.Id -ne $a.Name) { $a.Id -replace '^\\Device\\HarddiskVolume\d+', '' } else { '' })))
+    }
+    $L.Add('')
+}
 $L.Add('=== Хто писав на диск під час спостереження (лічильники Windows: разом із pipes і частиною мережі, тож це оцінка) ===')
 $wrTop = @($TopAgg | Where-Object { $_.WrMB -ge 1 } | Sort-Object WrMB -Descending | Select-Object -First 8)
 foreach ($p in $wrTop) {
@@ -2633,6 +3124,8 @@ $L.Add(('Сині екрани (BugCheck)                                 : {0}'
 $L.Add(('Апаратні помилки WHEA                                  : {0}' -f $WheaCount))
 foreach ($g in $WheaGroups) { $L.Add('  ' + (Format-WheaGroup $g)) }
 $L.Add(('Перезапуски відеодрайвера 4101 / LiveKernelEvent       : {0} / {1} нових{2}' -f $tdr.Count, $liveKe.Count, $(if ($liveKe.Count) { ' (' + (Get-LkeText $liveKe) + ')' } else { '' })))
+$L.Add(('Помилки відеодрайвера                                  : {0}' -f $(if ($GpuErrors.Count) { ($GpuErrors | Measure-Object Count -Sum).Sum } else { 0 })))
+foreach ($g in $GpuErrors) { $L.Add('  ' + (Format-DriverErrors $g $EventDays)) }
 if ($liveKeOld.Count) { $L.Add(('  старі звіти, які Windows надсилає повторно           : звітів {0}, спроб {1}' -f $liveKeOld.Count, $liveKeSent)) }
 $L.Add(('Збої дисків (тайм-аути, перезапуски, погані блоки)     : {0}' -f $stor.Count))
 foreach ($g in $DiskGroups) { $L.Add('  ' + (Format-DiskErrorGroup $g)) }
@@ -2653,9 +3146,28 @@ foreach ($d in $Disks) {
     }
     $L.Add(('{0} | {1} {2} {3} ГБ | {4}{5}' -f $d.FriendlyName, $d.MediaType, $d.BusType, $d.SizeGB, $d.HealthStatus, $rel))
 }
-foreach ($s in $Smart) {
-    $L.Add(('SMART {0} | {1}{17} | {2} | перевірку SMART пройдено: {3} | температура {4} °C (межа {5}) | ресурс використано {6}% | резерв {7}% | працював {8} год, увімкнень {9}, аварійних вимкнень {10} | помилок носія {11}, записів у журналі помилок {12} | понад робочу межу температури {13} хв, понад критичну {14} хв | записано {15} ТБ{16}' -f $s.Device, $s.Model, $s.Protocol, $(if ($s.Passed -eq $true) { 'так' } elseif ($s.Passed -eq $false) { 'НІ' } else { 'н/д' }), $s.TempC, $s.TempWarnC, $s.UsedPct, $s.SparePct, $s.PowerOnHours, $s.PowerCycles, $s.UnsafeShutdowns, $s.MediaErrors, $s.ErrLogEntries, $s.WarnTempMin, $s.CritTempMin, $s.WrittenTB, $(if ($null -ne $s.Reallocated) { ' | перепризначених {0}, нестабільних {1}, невиправних {2}, CRC {3}' -f $s.Reallocated, $s.Pending, $s.Uncorrectable, $s.CrcErrors } else { '' }), $(if ($s.Media) { ' (' + $s.Media + ')' } else { '' })))
+# One line of the summary: only what the drive has really said.
+function Get-SmartLine($D) {
+    $has = { param($v) $null -ne $v -and "$v" -ne '' }
+    $o = @(
+        if (& $has $D.Model) { '{0}{1}' -f $D.Model, $(if ($D.Media) { ' (' + $D.Media + ')' } else { '' }) }
+        if (& $has $D.Passed) { 'перевірку SMART пройдено: {0}' -f $(if ($D.Passed -eq $true) { 'так' } else { 'НІ' }) }
+        if (& $has $D.TempC) { 'температура {0} °C{1}' -f $D.TempC, $(if (& $has $D.TempWarnC) { " (межа $($D.TempWarnC))" } else { '' }) }
+        if (& $has $D.UsedPct) { 'ресурс використано {0}%' -f $D.UsedPct }
+        if (& $has $D.SparePct) { 'резерв {0}%' -f $D.SparePct }
+        $w = @(foreach ($x in @('працював {0} год', $D.PowerOnHours), @('увімкнень {0}', $D.PowerCycles), @('аварійних вимкнень {0}', $D.UnsafeShutdowns)) { if (& $has $x[1]) { $x[0] -f $x[1] } })
+        if ($w.Count) { $w -join ', ' }
+        $w = @(foreach ($x in @('помилок носія {0}', $D.MediaErrors), @('записів у журналі помилок {0}', $D.ErrLogEntries)) { if (& $has $x[1]) { $x[0] -f $x[1] } })
+        if ($w.Count) { $w -join ', ' }
+        $w = @(foreach ($x in @('понад робочу межу температури {0} хв', $D.WarnTempMin), @('понад критичну {0} хв', $D.CritTempMin)) { if (& $has $x[1]) { $x[0] -f $x[1] } })
+        if ($w.Count) { $w -join ', ' }
+        if (& $has $D.WrittenTB) { 'записано {0} ТБ' -f $D.WrittenTB }
+        if (& $has $D.Reallocated) { 'перепризначених {0}, нестабільних {1}, невиправних {2}, CRC {3}' -f $D.Reallocated, $D.Pending, $D.Uncorrectable, $D.CrcErrors }
+    )
+    if (-not $o.Count) { return 'SMART {0} | диск не віддав своїх даних{1}' -f $D.Device, $(if ($D.Messages) { ': ' + (Short $D.Messages 200) } else { '' }) }
+    'SMART {0} | {1}' -f $D.Device, ($o -join ' | ')
 }
+foreach ($s in $Smart) { $L.Add((Get-SmartLine $s)) }
 if ($sSsd) { $L.Add(('Температура SSD під час перевірки: у середньому {0} °C, максимум {1} °C' -f (S $sSsd Avg), (S $sSsd Max))) }
 foreach ($v in $Vols) { $L.Add(('{0}: вільно {1} ГБ з {2} ГБ ({3})' -f $v.DriveLetter, $v.FreeGB, $v.SizeGB, $v.FileSystem)) }
 $L.Add('')

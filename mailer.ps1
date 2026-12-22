@@ -931,8 +931,8 @@ function Get-OldWindowsText([int]$Build) {
 }
 
 # What fits this laptop, in words: age, BIOS, where the drivers are, the built-in test, the quiet modes, Windows 10.
-# Nothing at all for a virtual machine.
-function Get-LaptopLines($Id, [string]$CpuName, [string]$Windows, [datetime]$Now = (Get-Date)) {
+# Nothing at all for a virtual machine. $CoolingOk: a test has just shown that the cooling is fine.
+function Get-LaptopLines($Id, [string]$CpuName, [string]$Windows, [datetime]$Now = (Get-Date), [switch]$CoolingOk) {
     if (('{0} {1}' -f $Id.Vendor, $Id.Name) -match 'Virtual|VMware|QEMU|Xen|innotek') { return , @() }
     $o = New-Object Collections.Generic.List[string]
     $h = Get-LaptopHelp $Id
@@ -941,8 +941,9 @@ function Get-LaptopLines($Id, [string]$CpuName, [string]$Windows, [datetime]$Now
     if ($y) {
         $age = $Now.Year - $y
         if ($age -ge 3) {
-            $t = 'Вік: такий процесор випускають з {0} року, тож ноутбуку може бути до {1}.' -f $y, (& $yrs $age)
-            $t += ' Термопаста за 3–4 роки зазвичай висихає, а в радіаторі збирається пил: якщо ноутбук не чистили, почніть із цього.'
+            $t = 'Вік: такий процесор випускають з {0} року, тож ноутбуку може бути до {1} років.' -f $y, $age
+            $t += if ($CoolingOk) { ' Термопаста за 3–4 роки зазвичай висихає, але перевірка перегріву не показала, тож чистити зараз немає потреби.' }
+                else { ' Термопаста за 3–4 роки зазвичай висихає, а в радіаторі збирається пил: якщо ноутбук не чистили, почніть із цього.' }
             if ($age -ge 4) { $t += ' Батарея в такому віці теж часто зношена.' }
             $o.Add($t)
         }
