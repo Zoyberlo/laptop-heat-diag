@@ -47,14 +47,16 @@ try {
         if (@($dk | Where-Object { -not $_.Model -or -not $_.Serial }).Count) { $fail += 'SSD log rows without model or serial' }
         if ($txt.Count -and -not $report.Contains('ДИСКИ (запис, знос і вільне місце)')) { $fail += 'SSD log written but the report has no disk section' }
     } else { Write-Host 'no SSD log: smartctl reads no drive here' }
-    $bat = @(Import-Csv -LiteralPath (Join-Path $base 'data\battery.csv') -ErrorAction SilentlyContinue)
+    # a missing file throws in Import-Csv whatever -ErrorAction says: PCs without a battery have no battery.csv
+    $batFile = Join-Path $base 'data\battery.csv'
+    $bat = @(if (Test-Path -LiteralPath $batFile) { Import-Csv -LiteralPath $batFile })
     if ($bat.Count) {
         Write-Host ('battery: ' + ($bat[0].PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ')
         if ($txt.Count -and -not $report.Contains('БАТАРЕЯ (знос)')) { $fail += 'battery.csv written but the report has no battery section' }
     } else { Write-Host 'no battery here' }
     if ($txt.Count -and -not $report.Contains('Усі підключені пристрої працюють без помилок') -and -not $report.Contains('ПРИСТРОЇ З ПОМИЛКАМИ')) { $fail += 'the report says nothing about devices' }
     $stFile = Join-Path $base 'data\selftest.csv'
-    $st = @(Import-Csv -LiteralPath $stFile -ErrorAction SilentlyContinue)
+    $st = @(if (Test-Path -LiteralPath $stFile) { Import-Csv -LiteralPath $stFile })
     if ($st.Count -lt 2 -or $st[-1].Status -notmatch '^(ok|aborted: user)$') { $fail += 'no cooling test row' } else { Write-Host ('cooling test: ' + ($st[-1].PSObject.Properties | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ') }
     if ((Test-Path -LiteralPath $stFile) -and ([IO.File]::ReadAllLines($stFile)[0] -notmatch ',PerfPct,LimitPct,PassivePct,Kpp37,CIdle,CLoad,WIdle,CPerW,CSrc,SpreadC$')) { $fail += 'selftest.csv did not get the throttling and maintenance columns' }
     if ($st.Count -ge 2 -and $st[-1].Status -eq 'ok' -and -not $st[-1].PerfPct -and @($rows | Where-Object { $_.PerfPct }).Count) { $fail += 'cooling test row without PerfPct' }

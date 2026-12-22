@@ -1,6 +1,6 @@
 # Background sensor logger (elevated). Installed by sensors-setup.ps1 into C:\Program Files\HeatDiag and started
 # at logon by the task "HeatDiag Sensors". Every 10 s it appends CPU temperature, package power, top core clock,
-# the hottest/coolest core and (ThinkPad) fan speed to <UserBase>\data\sensors-yyyy-MM-dd.csv, which monitor.ps1 reads
+# the hottest/coolest core and fan speed (where the laptop gives it) to <UserBase>\data\sensors-yyyy-MM-dd.csv, which monitor.ps1 reads
 # for the daily report; every minute the peak of each temperature sensor goes to temps-yyyy-MM-dd.csv.
 # Stops on <UserBase>\sensors-stop.flag, or when <UserBase> is gone (monitoring was switched off).
 param(
@@ -23,7 +23,7 @@ $DataDir = Join-Path $UserBase 'data'
 $StatePath = Join-Path $UserBase 'sensors-state.json'
 $LogPath = Join-Path $UserBase 'sensors.log'
 $StopFlag = Join-Path $UserBase 'sensors-stop.flag'
-$Cols = 'Time', 'CpuC', 'PkgW', 'CpuMHz', 'FanRpm', 'EcC', 'Limits', 'CoreMaxC', 'CoreMinC', 'CoreAvgC', 'EcTemps'
+$Cols = 'Time', 'CpuC', 'PkgW', 'CpuMHz', 'FanRpm', 'EcC', 'Limits', 'CoreMaxC', 'CoreMinC', 'CoreAvgC', 'EcTemps', 'Fan2Rpm'
 # temps-yyyy-MM-dd.csv: every temperature sensor and the fan, the highest value of each minute (long format: the
 # sensors differ from laptop to laptop)
 $TempCols = 'Time', 'Sensor', 'Max'
@@ -178,10 +178,14 @@ function Get-UpdSettings {
     $s
 }
 $State = @{ pid = $PID; started = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $Inv); lastSample = ''; interval = $IntervalSec
-    cpuC = $null; fanRpm = $null; pawnIo = $false; thinkPad = $false; model = ''; error = ''
+    cpuC = $null; fanRpm = $null; fan2Rpm = $null; pawnIo = $false; thinkPad = $false; model = ''; error = ''
+    maker = ''; fanSource = ''; fanSilent = $false   # fanSource: what gives the fan speed; fanSilent: it has only ever said 0
+    tjMax = $null                                    # the CPU's own temperature limit, when it reports one (Intel)
     appVersion = $(if ($HdLoaded) { Get-HdVersion $PSScriptRoot } else { '0.0' }); lastUpdateCheck = ''; lastUpdateError = '' }
+$FanSeen = ''
+try { if (Test-Path -LiteralPath $StatePath) { $FanSeen = [string](([IO.File]::ReadAllText($StatePath) | ConvertFrom-Json).fanSource) } } catch { }
 try {
-    $L = Initialize-Lhm (Join-Path $PSScriptRoot 'lhm')
+    $L = Initialize-Lhm (Join-Path $PSScriptRoot 'lhm') $FanSeen
 } catch {
     $State.error = 'LibreHardwareMonitor did not start: ' + $_.Exception.Message
     Write-Log $State.error
@@ -189,7 +193,9 @@ try {
     exit 1
 }
 $State.pawnIo = $L.PawnIo; $State.thinkPad = [bool]$L.EcType; $State.model = $L.Model
+if ($L.Maker) { $State.maker = $L.Maker.Key; $State.fanSource = $FanSeen }
 Write-Log ('started: pid {0}, every {1} s, {2}, PawnIO {3}, ThinkPad EC {4}' -f $PID, $IntervalSec, $L.Model, $L.PawnIo, [bool]$L.EcType)
+if ($L.Maker) { foreach ($x in $L.Maker.Notes) { Write-Log ('maker interface: ' + $x) } }
 try {
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $invPath = Join-Path $DataDir 'sensors-inventory.txt'
@@ -212,12 +218,17 @@ try {
             $path = Join-Path $DataDir ('sensors-{0}.csv' -f $now.ToString('yyyy-MM-dd', $Inv))
             if (Test-PlainPath $path) {
                 Update-CsvHeader $path ($Cols -join ',')
-                $line = (@($now.ToString('yyyy-MM-dd HH:mm:ss', $Inv), $r.CpuC, $r.PkgW, $r.CpuMHz, $r.FanRpm, $r.EcC, $r.Limits, $r.CoreMaxC, $r.CoreMinC, $r.CoreAvgC, $r.EcTemps) | ForEach-Object { ConvertTo-Field $_ }) -join ','
+                $line = (@($now.ToString('yyyy-MM-dd HH:mm:ss', $Inv), $r.CpuC, $r.PkgW, $r.CpuMHz, $r.FanRpm, $r.EcC, $r.Limits, $r.CoreMaxC, $r.CoreMinC, $r.CoreAvgC, $r.EcTemps, $r.Fan2Rpm) | ForEach-Object { ConvertTo-Field $_ }) -join ','
                 [HeatDiagSafeFile]::Append($path, (($Cols -join ',') + "`r`n"), ($line + "`r`n"), $true)
             } else { $State.error = 'refused to write: the data folder is a link' }
             if ($r.All) { Add-TempPeaks $r.All $now }
             $State.lastSample = $now.ToString('yyyy-MM-dd HH:mm:ss', $Inv)
-            $State.cpuC = $r.CpuC; $State.fanRpm = $r.FanRpm
+            $State.cpuC = $r.CpuC; $State.tjMax = $L.TjMax
+            if ($L.Maker) {
+                if ($null -ne $r.FanRpm -or -not $L.Maker.EverySec) { $State.fanRpm = $r.FanRpm; $State.fan2Rpm = $r.Fan2Rpm }   # a slow interface is asked once a minute: keep the last answer
+                $State.fanSilent = [bool]$L.Maker.Silent
+                if ($L.Maker.Active) { $State.fanSource = $L.Maker.Active.Kind }
+            } else { $State.fanRpm = $r.FanRpm; if ($null -ne $r.FanRpm) { $State.fanSource = 'ec' } }
             if ($null -eq $r.CpuC) {
                 $noTemp++
                 if ($noTemp -eq 3) { $State.error = $(if ($L.PawnIo) { 'no CPU temperature from LibreHardwareMonitor' } else { 'no CPU temperature: the PawnIO driver is not installed' }); Write-Log $State.error }

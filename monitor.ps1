@@ -305,10 +305,14 @@ if (Test-Path -LiteralPath $SmartExe) {
 }
 $SsdAll = $SsdDevs   # kept when slow readings switch the minute temperature off: the hourly log still reads them
 $SsdHealth = @{}     # device name -> @{ At; H = ConvertFrom-SmartJson }
+$DriveMedia = @{}    # device name -> 'SSD', 'HDD' or '' (as Windows says; NVMe drives are always SSDs)
 function Read-SmartDevice($D) {
     try {
         $o = (& $SmartExe -i -A -j -d $D.type $D.name 2>$null) -join "`n" | ConvertFrom-Json -ErrorAction Stop
-        $h = ConvertFrom-SmartJson $o ([string]$D.name)
+        if (-not $DriveMedia.ContainsKey([string]$D.name)) {
+            $DriveMedia[[string]$D.name] = if ($D.type -match 'nvme') { 'SSD' } else { Get-DriveMedia ([string]$D.name) ([string]$o.model_name) (Get-DiskInventory) }
+        }
+        $h = ConvertFrom-SmartJson $o ([string]$D.name) $DriveMedia[[string]$D.name]
         if ($h) { $script:SsdHealth[[string]$D.name] = @{ At = Get-Date; H = $h } }
         return $o
     } catch { }
@@ -323,7 +327,7 @@ function Get-SsdTemp {
     $t = [Diagnostics.Stopwatch]::StartNew()
     foreach ($d in $SsdDevs) {
         $o = Read-SmartDevice $d
-        if ($o) {
+        if ($o -and [string]$SsdHealth[[string]$d.name].H.Media -ne 'HDD') {   # a hard disk's temperature goes only into the hourly disk log
             $c = $o.temperature.current
             if ($null -ne $c -and ($null -eq $max -or $c -gt $max)) { $max = [double]$c }
         }
@@ -579,6 +583,8 @@ try {
     $ModelText = ('{0} {1}' -f $csp.Vendor, $(if ($csp.Version -and $csp.Version -notmatch '^(None|System Version)$') { $csp.Version } else { $csp.Name })).Trim()
     $ModelType = [string]$csp.Name
 } catch { }
+$LaptopId = Get-LaptopId
+$Laptop = Get-LaptopHelp $LaptopId
 $CpuName = ''
 try { $CpuName = ([string](Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Name).Trim() } catch { }
 # ThinkPad T14s Gen 1 AMD (machine types 20UH, 20UJ): Notebookcheck measured about 18 W of sustained load in the
@@ -681,8 +687,8 @@ function Get-SelfTestSection([datetime]$From, [datetime]$To) {
             }
         } elseif ($null -ne $w) { $mean.Add(('Це перший результат у режимі «{0}»: з ним порівнюватимуться наступні тижні.' -f (& $mode $r.Mode))) }
         if ($null -ne $w -and $null -ne $w0 -and $w0 -gt 0 -and $w / $w0 -le 0.8) {
-            $why = if ($null -ne $c -and $c -ge 88) { 'і температура біля межі: це нагрів' }
-                elseif ($null -ne $c -and $c -ge 80) { 'а процесор при цьому {0} °C: прошивка стримує нагрів, знижуючи потужність. Якщо з тижнями ватів стає менше при тій самій температурі, це пил чи термопаста' -f (F $c) }
+            $why = if ($null -ne $c -and $c -ge $WarmC - 2) { 'і температура біля межі: це нагрів' }
+                elseif ($null -ne $c -and $c -ge $WarmC - 10) { 'а процесор при цьому {0} °C: прошивка стримує нагрів, знижуючи потужність. Якщо з тижнями ватів стає менше при тій самій температурі, це пил чи термопаста' -f (F $c) }
                 elseif ($null -ne $c) { 'а температура невисока: це обмеження потужності, яке задає прошивка в цьому режимі, а не перегрів' }
                 else { 'процесор доходить до межі температури чи потужності, яку задає прошивка' }
             $mean.Add(('Потужність падає вже за 3 хв ({0} → {1} Вт), {2}.' -f (F $w0 '0.#'), (F $w '0.#'), $why))
@@ -786,7 +792,7 @@ function Get-DiskSection([datetime]$From, [datetime]$To, $Rows, [int]$Crashes) {
         Oks = New-Object Collections.Generic.List[string]; Tags = New-Object Collections.Generic.List[string] }
     $fromS = Format-Time $From
     $gb = { param($v) if ($null -eq $v) { '—' } elseif ($v -ge 1000) { '{0} ТБ' -f (F ($v / 1000) '0.0#') } elseif ($v -ge 10) { '{0} ГБ' -f (F $v) } else { '{0} ГБ' -f (F $v '0.#') } }
-    $drives = 0
+    $drives = 0; $ssds = 0; $hdds = 0
     $all = Import-Period 'disk' $To.AddDays(-90) $To.AddSeconds(1) 'Time'   # assigned first: it returns its list wrapped
     foreach ($g in @($all | Group-Object Serial)) {
         $rs = @($g.Group | Sort-Object Time)
@@ -801,8 +807,13 @@ function Get-DiskSection([datetime]$From, [datetime]$To, $Rows, [int]$Crashes) {
         $wear = Get-Num $last.WearPct; $wearF = Get-Num $first.WearPct; $spare = Get-Num $last.SparePct
         $med = Get-Num $last.MediaErrors; $med0 = Get-Num $p0.MediaErrors; $cw = Get-Num $last.CriticalWarning
         $us = Get-Num $last.UnsafeShutdowns; $us0 = Get-Num $p0.UnsafeShutdowns; $poh = Get-Num $last.PowerOnHours
-        $name = 'SSD {0}{1}' -f $last.Model, $(if ($last.Bus) { ' (' + $last.Bus + ')' } else { '' })
-        $res.Lines.Add(('{0}: за весь час записано {1}, прочитано {2}{3}.' -f $name, (& $gb $w), (& $gb (Get-Num $last.ReadGB)), $(if ($null -ne $poh) { '; увімкнений {0} год за лічильником диска' -f (F $poh) } else { '' })))
+        $isHdd = [string]$last.Media -eq 'HDD'
+        if ($isHdd) { $hdds++ } else { $ssds++ }
+        $name = '{0} {1}{2}' -f $(if ($isHdd) { 'Жорсткий диск' } else { 'SSD' }), $last.Model, $(if ($last.Bus) { ' (' + $last.Bus + ')' } else { '' })
+        $errWord = if ($isHdd) { 'пошкоджених секторів' } else { 'помилок носія' }
+        $hours = if ($null -ne $poh) { 'увімкнений {0} год за лічильником диска' -f (F $poh) } else { '' }
+        if ($null -eq $w -and $null -eq (Get-Num $last.ReadGB)) { $res.Lines.Add(('{0}: скільки записано, цей диск не повідомляє{1}.' -f $name, $(if ($hours) { '; ' + $hours } else { '' }))) }   # most hard disks, some SATA SSDs
+        else { $res.Lines.Add(('{0}: за весь час записано {1}, прочитано {2}{3}.' -f $name, (& $gb $w), (& $gb (Get-Num $last.ReadGB)), $(if ($hours) { '; ' + $hours } else { '' }))) }
         # writes: in this period, and per day by the calendar over all the days logged (up to 90)
         $wr = @()
         if ($null -ne $w -and $null -ne $w0 -and $p0 -ne $last) { $wr += 'за цей період {0}' -f (& $gb ([math]::Max(0, $w - $w0))) }
@@ -817,7 +828,7 @@ function Get-DiskSection([datetime]$From, [datetime]$To, $Rows, [int]$Crashes) {
         $hp = @()
         if ($null -ne $wear) { $hp += 'знос {0}%{1}' -f (F $wear), $(if ($null -ne $wearF -and $wear - $wearF -ge 1) { ' (+{0} за {1} дн.)' -f (F ($wear - $wearF)), (F $spanD) } else { '' }) }
         if ($null -ne $spare) { $hp += 'резервних блоків {0}%' -f (F $spare) }
-        if ($null -ne $med) { $hp += 'помилок носія {0}{1}' -f (F $med), $(if ($null -ne $med0 -and $med -gt $med0) { ' (+{0} за період)' -f (F ($med - $med0)) } else { '' }) }
+        if ($null -ne $med) { $hp += '{0} {1}{2}' -f $errWord, (F $med), $(if ($null -ne $med0 -and $med -gt $med0) { ' (+{0} за період)' -f (F ($med - $med0)) } else { '' }) }
         if ($null -ne $us) {
             $hp += 'раптових вимкнень живлення {0}{1}' -f (F $us), $(if ($null -ne $us0 -and $us -gt $us0) { ' (+{0} за період{1})' -f (F ($us - $us0)), $(if ($Crashes) { '; Windows теж записала аварійне вимкнення' } else { '' }) } else { '' })
         }
@@ -825,21 +836,26 @@ function Get-DiskSection([datetime]$From, [datetime]$To, $Rows, [int]$Crashes) {
         if ($hp.Count) { $res.Lines.Add('  Стан: ' + ($hp -join ', ') + '.') }
         $bad = $false
         if ($null -ne $med -and $null -ne $med0 -and $med -gt $med0) {
-            $res.Flags.Add(('{0}: нові помилки носія ({1} → {2}): це дані, які диск не зміг прочитати чи записати. Диск починає псуватися: скопіюйте важливі файли на інший диск чи в хмару.' -f $name, (F $med0), (F $med)))
-            $res.Tags.Add('помилки SSD'); $bad = $true
-        } elseif ($null -ne $med -and $med -gt 0) { $res.Flags.Add(('{0}: помилок носія {1} (нових за період немає). Варто мати копію важливих файлів.' -f $name, (F $med))); $bad = $true }
+            $res.Flags.Add(('{0}: нові {1} ({2} → {3}): це дані, які диск не зміг прочитати чи записати. Диск починає псуватися: скопіюйте важливі файли на інший диск чи в хмару.' -f $name, $(if ($isHdd) { 'пошкоджені сектори' } else { 'помилки носія' }), (F $med0), (F $med)))
+            $res.Tags.Add($(if ($isHdd) { 'помилки диска' } else { 'помилки SSD' })); $bad = $true
+        } elseif ($null -ne $med -and $med -gt 0) { $res.Flags.Add(('{0}: {1} {2} (нових за період немає). Варто мати копію важливих файлів.' -f $name, $errWord, (F $med))); $bad = $true }
         if ($null -ne $cw -and $cw -ne 0) {
-            $res.Flags.Add(('{0} сам повідомляє про проблему: {1}.' -f $name, (Get-SsdWarnText ([int]$cw))))
-            $res.Tags.Add('попередження SSD'); $bad = $true
+            $res.Flags.Add(('{0} сам повідомляє про проблему: {1}.' -f $name, $(if ($isHdd) { 'він не пройшов власну перевірку SMART і може скоро відмовити. Негайно скопіюйте з нього дані' } else { Get-SsdWarnText ([int]$cw) })))
+            $res.Tags.Add($(if ($isHdd) { 'диск відмовляє' } else { 'попередження SSD' })); $bad = $true
+        }
+        if ($isHdd) {
+            $ht = @($inP | ForEach-Object { Get-Num $_.TempC } | Where-Object { $null -ne $_ } | Measure-Object -Maximum).Maximum
+            if ($null -ne $ht -and $ht -ge $HddHotC) { $res.Flags.Add(('{0} нагрівався до {1} °C. Жорсткі диски розраховані на температуру до {2} °C: від перегріву вони псуються.' -f $name, (F $ht), $HddHotC)); $res.Tags.Add('диск гарячий'); $bad = $true }
         }
         if ($null -ne $wear -and $wear -ge 80) {
             $res.Flags.Add(('{0} витратив {1}% свого ресурсу запису: час планувати заміну й мати копію важливих файлів.' -f $name, (F $wear)))
             $res.Tags.Add('знос SSD'); $bad = $true
         }
-        if (-not $bad -and ($null -ne $wear -or $null -ne $med)) { $res.Oks.Add(('{0}: знос {1}%, помилок носія немає.' -f $name, (F $wear))) }
+        if (-not $bad -and ($null -ne $wear -or $null -ne $med)) { $res.Oks.Add(('{0}: {1}{2} немає.' -f $name, $(if ($null -ne $wear) { 'знос {0}%, ' -f (F $wear) } else { '' }), $errWord)) }
     }
-    if ($drives) { $res.Lines.Add('  Що це означає: звичайна робота — 10–50 ГБ запису на день. Головне — знос: це частка ресурсу запису, яку диск уже витратив; якщо за рік він росте на кілька відсотків, диска вистачить на роки. Ці цифри рахує сам SSD, вони точні.') }
-    elseif (-not @($SsdAll).Count) { $res.Lines.Add('Стану SSD не видно: smartctl не знайшов внутрішнього диска, який би відповідав без прав адміністратора.') }
+    if ($hdds) { $res.Lines.Add('  Жорсткий диск (HDD) — не SSD: він механічний і в десятки разів повільніший, тож Windows на ньому довго вмикається й «задумується», коли диск зайнятий. Заміна на SSD — найпомітніше прискорення для такого ноутбука.') }
+    if ($ssds) { $res.Lines.Add('  Що це означає: звичайна робота — 10–50 ГБ запису на день. Головне — знос: це частка ресурсу запису, яку диск уже витратив; якщо за рік він росте на кілька відсотків, диска вистачить на роки. Ці цифри рахує сам SSD, вони точні.') }
+    elseif (-not $hdds -and -not @($SsdAll).Count) { $res.Lines.Add('Стану диска не видно: smartctl не знайшов внутрішнього диска, який би відповідав без прав адміністратора. Так буває, зокрема, коли диск працює через Intel RST (режим RAID у BIOS).') }
 
     # everything Windows wrote and read, all disks together (USB sticks too)
     $wSum = 0.0; $tSum = 0.0; $n = 0
@@ -956,8 +972,8 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             if ($null -eq $s.zoneMax -or $z -gt $s.zoneMax) { $s.zoneMax = $z; $s.zoneMaxAt = $r.Time }
             if ($null -eq $s.zoneMin -or $z -lt $s.zoneMin) { $s.zoneMin = $z }
             $s.zoneN++
-            if ($z -ge 90) { $s.z90++ }
-            if ($z -ge 95) { $s.z95++ }
+            if ($z -ge $WarmC) { $s.z90++ }   # z90, z95, c90, c95: rows at the "warm" and "hot" limits of this CPU (90 and 95 °C on most Ryzens)
+            if ($z -ge $HotC) { $s.z95++ }
             if ($null -eq $h.Zone -or $z -gt $h.Zone) { $h.Zone = $z }
         }
         if ($null -ne $w) { $s.pkgSum += $w; $s.pkgN++; if ($null -eq $s.pkgMax -or $w -gt $s.pkgMax) { $s.pkgMax = $w }; if ($null -eq $h.W -or $w -gt $h.W) { $h.W = $w } }
@@ -996,11 +1012,11 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $dur = { param($n) Format-Dur ($n * $iv) }
 
     # ---- sensors from LibreHardwareMonitor (written by the elevated logger; absent when it is not set up)
-    # Real CPU temperature, ThinkPad fan, package power. When the CPU temperature is there, it replaces the
+    # Real CPU temperature, fan (where the laptop gives it), package power. When the CPU temperature is there, it replaces the
     # ACPI thermal zone, which on many laptops is fake or flat.
     $sens = Import-Period 'sensors' $From $To 'Time'
     $sn = @{ cMax = $null; cMaxAt = ''; cSum = 0.0; cN = 0; allN = 0; tMax = $null; tMaxAt = ''; c90 = 0; c95 = 0; wMax = $null; wSum = 0.0; wN = 0; mhzMax = $null
-        fanN = 0; fanMin = $null; fanMax = $null; fanSum = 0.0; fan0 = 0; fan0Hot = 0; fanFullHot = 0; ecMax = $null; coreMax = $null; coreMaxAt = '' }
+        fanN = 0; fanMin = $null; fanMax = $null; fanSum = 0.0; fan0 = 0; fan0Hot = 0; fanFullHot = 0; fan2Min = $null; fan2Max = $null; ecMax = $null; coreMax = $null; coreMaxAt = '' }
     $sensHour = @{}; $limMax = [ordered]@{}; $ecRegMax = @{}
     $sT = New-Object 'Collections.Generic.List[long]'; $sC = New-Object 'Collections.Generic.List[object]'; $sF = New-Object 'Collections.Generic.List[object]'
     $sH = New-Object 'Collections.Generic.List[bool]'   # row taken during the one-off check's stress test / cool-down
@@ -1027,8 +1043,8 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
                 else {
                     $sn.cSum += $c; $sn.cN++
                     if ($null -eq $sn.cMax -or $c -gt $sn.cMax) { $sn.cMax = $c; $sn.cMaxAt = [string]$r.Time }
-                    if ($c -ge 90) { $sn.c90++ }
-                    if ($c -ge 95) { $sn.c95++ }
+                    if ($c -ge $WarmC) { $sn.c90++ }
+                    if ($c -ge $HotC) { $sn.c95++ }
                 }
                 $hk = ([string]$r.Time).Substring(0, 13)
                 if (-not $sensHour.ContainsKey($hk) -or $c -gt $sensHour[$hk]) { $sensHour[$hk] = $c }
@@ -1036,7 +1052,9 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             if ($null -ne $w) { $sn.wSum += $w; $sn.wN++; if ($null -eq $sn.wMax -or $w -gt $sn.wMax) { $sn.wMax = $w } }
             if ($null -ne $mhz -and ($null -eq $sn.mhzMax -or $mhz -gt $sn.mhzMax)) { $sn.mhzMax = $mhz }
             if ($null -ne $ec -and $ec -gt 0 -and $ec -lt 128 -and ($null -eq $sn.ecMax -or $ec -gt $sn.ecMax)) { $sn.ecMax = $ec }
-            # the hottest core (outside the program's own load) and every EC sensor of a ThinkPad (once a minute)
+            $f2 = Get-Num $r.Fan2Rpm
+            if ($null -ne $f2) { if ($null -eq $sn.fan2Min -or $f2 -lt $sn.fan2Min) { $sn.fan2Min = $f2 }; if ($null -eq $sn.fan2Max -or $f2 -gt $sn.fan2Max) { $sn.fan2Max = $f2 } }
+            # the hottest core (outside the program's own load) and every sensor of the board (once a minute)
             $hc = Get-Num $r.CoreMaxC
             if ($null -ne $hc -and -not $sH[$i] -and ($null -eq $sn.coreMax -or $hc -gt $sn.coreMax)) { $sn.coreMax = $hc; $sn.coreMaxAt = [string]$r.Time }
             if ($r.EcTemps) { foreach ($kv in ([string]$r.EcTemps -split ';')) { $p = $kv -split '=', 2; $v = Get-Num $p[1]; if ($p.Count -eq 2 -and $null -ne $v -and (-not $ecRegMax.ContainsKey($p[0]) -or $v -gt $ecRegMax[$p[0]])) { $ecRegMax[$p[0]] = $v } } }
@@ -1057,10 +1075,10 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
                 else { $run = @{ Start = [string]$r.Time; End = [string]$r.Time; EndT = $sT[$i]; N = 1 }; $fan0Runs.Add($run) }
             }
         }
-        # the fan near its top speed and the CPU still at 90+ °C: the cooling itself cannot keep up
+        # the fan near its top speed and the CPU still near its limit: the cooling itself cannot keep up
         if ($null -ne $sn.fanMax -and $sn.fanMax -ge 1000) {
             for ($i = 0; $i -lt $sens.Count; $i++) {
-                if (-not $sH[$i] -and $null -ne $sF[$i] -and $sF[$i] -ge 0.9 * $sn.fanMax -and $null -ne $sC[$i] -and $sC[$i] -ge 90) { $sn.fanFullHot++ }
+                if (-not $sH[$i] -and $null -ne $sF[$i] -and $sF[$i] -ge 0.9 * $sn.fanMax -and $null -ne $sC[$i] -and $sC[$i] -ge $WarmC) { $sn.fanFullHot++ }
             }
         }
     }
@@ -1068,7 +1086,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     $sdur = { param($n) Format-Dur ($n * $sIv) }
     $smin = { param($n) $n * $sIv / 60 }
     # A samples moment (clock below a share of base under load) gets the CPU temperature of the nearest sensor row
-    # within 10 s: 90+ °C means heat, anything cooler means a power or firmware limit.
+    # within 10 s: near the CPU's limit ($WarmC) means heat, anything cooler means a power or firmware limit.
     $classify = {
         param($Times)
         $res = @{ hot = 0; cool = 0; none = 0 }
@@ -1082,7 +1100,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             foreach ($k in $j, ($j + 1)) {
                 if ($k -lt $sT.Count -and $null -ne $sC[$k]) { $d = [math]::Abs($sT[$k] - $t); if ($d -lt $bd) { $bd = $d; $best = $sC[$k] } }
             }
-            if ($null -ne $best -and $bd -le 100000000L) { if ($best -ge 90) { $res.hot++ } else { $res.cool++ } } else { $res.none++ }
+            if ($null -ne $best -and $bd -le 100000000L) { if ($best -ge $WarmC) { $res.hot++ } else { $res.cool++ } } else { $res.none++ }
         }
         $res
     }
@@ -1250,20 +1268,20 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     if ($useSensT) {
         # real CPU temperature from the sensor; the ACPI zone is not used for verdicts then
         $c90min = & $smin $sn.c90
-        if ($sn.cMax -ge 95) {
-            $flags.Add(('Процесор нагрівався до {0} °C ({1}): вище 95 °C {2}, вище 90 °C {3}. Це межа, біля якої процесор сам скидає частоту, щоб не перегрітися (Ryzen 4000 близько 95 °C, Intel 100 °C).' -f
-                (F $sn.cMax), $sn.cMaxAt.Substring(11, 5), (& $sdur $sn.c95), (& $sdur $sn.c90)))
+        if ($sn.cMax -ge $HotC) {
+            $flags.Add(('Процесор нагрівався до {0} °C ({1}): {4} °C і вище {2}, {5} °C і вище {3}. Біля {6} °C цей процесор сам скидає частоту, щоб не перегрітися.' -f
+                (F $sn.cMax), $sn.cMaxAt.Substring(11, 5), (& $sdur $sn.c95), (& $sdur $sn.c90), $HotC, $WarmC, $MaxC))
             $tags.Add(('перегрів {0}°C' -f [math]::Round($sn.cMax)))
             if ($c90min -ge 10) { $tags.Add('гарячий') }
         } elseif ($c90min -ge 10) {
-            $flags.Add(('Процесор довго був гарячим: вище 90 °C {0}, максимум {1} °C ({2}).' -f (& $sdur $sn.c90), (F $sn.cMax), $sn.cMaxAt.Substring(11, 5)))
+            $flags.Add(('Процесор довго був гарячим: {3} °C і вище {0}, максимум {1} °C ({2}).' -f (& $sdur $sn.c90), (F $sn.cMax), $sn.cMaxAt.Substring(11, 5), $WarmC))
             $tags.Add('гарячий')
         } elseif ($sn.cN) { $oks.Add(('Температура процесора за датчиком до {0} °C ({1}), у середньому {2} °C{3}.' -f (F $sn.cMax), $sn.cMaxAt.Substring(11, 5), (F ($sn.cSum / $sn.cN)), $(if ($null -ne $sn.tMax) { ' (без стрес-тесту разової перевірки)' } else { '' }))) }
     } elseif ($zoneFlat) {
         $flags.Add(('Справжньої температури процесора не видно: термозона ACPI весь час показує {0} °C, це не датчик процесора. Щоб її бачити, встановіть датчики: вкладка «Фоновий моніторинг» → «Температура процесора й вентилятор».' -f (F $s.zoneMax)))
     } elseif ($null -ne $s.zoneMax) {
-        if ($s.z95 -gt 0) { $flags.Add(('Процесор нагрівався до {0} °C, вище 95 °C {1}.' -f (F $s.zoneMax), (& $dur $s.z95))); $tags.Add('перегрів') }
-        elseif ((& $min $s.z90) -ge 10) { $flags.Add(('Процесор довго був гарячим: вище 90 °C {0}, максимум {1} °C.' -f (& $dur $s.z90), (F $s.zoneMax))); $tags.Add('гарячий') }
+        if ($s.z95 -gt 0) { $flags.Add(('Процесор нагрівався до {0} °C, {2} °C і вище {1}.' -f (F $s.zoneMax), (& $dur $s.z95), $HotC)); $tags.Add('перегрів') }
+        elseif ((& $min $s.z90) -ge 10) { $flags.Add(('Процесор довго був гарячим: {2} °C і вище {0}, максимум {1} °C.' -f (& $dur $s.z90), (F $s.zoneMax), $WarmC)); $tags.Add('гарячий') }
         else { $oks.Add(('Температура процесора до {0} °C ({1}).' -f (F $s.zoneMax), $s.zoneMaxAt.Substring(11, 5))) }
     }
     if ($sn.fanN) {
@@ -1274,19 +1292,19 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
             $tags.Add('вентилятор?')
         } elseif ($sn.fanMax -gt 0) { $oks.Add(('Вентилятор крутився, до {0} об/хв.' -f (F $sn.fanMax))) }
         if ((& $smin $sn.fanFullHot) -ge 5) {
-            $flags.Add(('Охолодження не встигає навіть на повних обертах вентилятора: {0} процесор тримався на 90+ °C, коли вентилятор крутився на {1}+ об/хв. Найчастіша причина: пил у радіаторі або висохла термопаста.' -f
-                (& $sdur $sn.fanFullHot), (F ([math]::Floor(0.9 * $sn.fanMax / 100) * 100))))
+            $flags.Add(('Охолодження не встигає навіть на повних обертах вентилятора: {0} процесор тримався на {2}+ °C, коли вентилятор крутився на {1}+ об/хв. Найчастіша причина: пил у радіаторі або висохла термопаста.' -f
+                (& $sdur $sn.fanFullHot), (F ([math]::Floor(0.9 * $sn.fanMax / 100) * 100)), $WarmC))
             $tags.Add('охолодження')
         }
     }
     $thrDone = $false
     if ($useSensT -and $thrT.Count) {
-        # why the clock dropped: heat (90+ °C at that moment) or a power / firmware limit
+        # why the clock dropped: heat (near the CPU's limit at that moment) or a power / firmware limit
         $th = & $classify $thrT
         $share = if ($s.loadN) { $s.throttleN / $s.loadN * 100 } else { 0 }
         if (($s.loadN -ge (300 / $iv) -and $share -ge 20) -or (& $min $th.hot) -ge 2) {
             $parts = @()
-            if ($th.hot) { $parts += 'через перегрів (процесор мав 90+ °C) {0}' -f (& $dur $th.hot) }
+            if ($th.hot) { $parts += 'через перегрів (процесор мав {1}+ °C) {0}' -f (& $dur $th.hot), $WarmC }
             if ($th.cool) { $parts += 'не через температуру, а через обмеження живлення чи прошивки {0} (зарядка, батарея, режим живлення, BIOS)' -f (& $dur $th.cool) }
             if ($th.none) { $parts += 'без даних датчика {0}' -f (& $dur $th.none) }
             $flags.Add(('Під навантаженням частота падала нижче 60% базової у {0}% часу ({1}), мінімум {2} МГц: {3}.' -f (F $share), (& $dur $s.throttleN), (F $s.minFreqLoad), ($parts -join '; ')))
@@ -1305,7 +1323,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $why = 'так поводиться ноутбук при сильному перегріві або слабкій зарядці'
         if ($useSensT) {
             $sv = & $classify $sevT
-            if ($sv.hot -gt 0 -and $sv.hot -ge $sv.cool) { $why = 'процесор мав тоді 90+ °C, тобто це перегрів' }
+            if ($sv.hot -gt 0 -and $sv.hot -ge $sv.cool) { $why = 'процесор мав тоді {0}+ °C, тобто це перегрів' -f $WarmC }
             elseif ($sv.cool -gt 0) { $why = 'температура процесора була нормальна, тож причина в живленні: слабка чи не рідна зарядка, батарея, режим живлення або BIOS' }
         }
         $flags.Add(('Частота процесора падала нижче третини базової при навантаженні {0}: {1}.' -f (& $dur $s.severeN), $why))
@@ -1480,7 +1498,8 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('ДАТЧИКИ (LibreHardwareMonitor)')
         if ($useSensT) {
             $hot = ''
-            if ($sn.c90) { $hot = '; вище 90 °C {0}' -f (& $sdur $sn.c90); if ($sn.c95) { $hot += ', вище 95 °C {0}' -f (& $sdur $sn.c95) } }
+            if ($sn.c90) { $hot = '; {1} °C і вище {0}' -f (& $sdur $sn.c90), $WarmC; if ($sn.c95) { $hot += ', {1} °C і вище {0}' -f (& $sdur $sn.c95), $HotC } }
+            $hot += '; сам скидає частоту біля {0} °C' -f $MaxC
             if ($sn.cN) { $L.Add(('Процесор: до {0} °C ({1}), у середньому {2} °C{3}.' -f (F $sn.cMax), $sn.cMaxAt.Substring(11, 5), (F ($sn.cSum / $sn.cN)), $hot)) }
             if ($null -ne $sn.tMax) { $L.Add(('Процесор під час стрес-тесту разової перевірки: до {0} °C ({1}); у висновках вище не враховано.' -f (F $sn.tMax), $sn.tMaxAt.Substring(11, 5))) }
         } else { $L.Add('Процесор: температуру датчик не віддав.') }
@@ -1489,10 +1508,18 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         if ($sn.fanN) {
             $still = ''
             if ($sn.fan0) { $still = '; стояв {0}% часу' -f (F ($sn.fan0 / $sn.fanN * 100)); if ($sn.fan0Hot) { $still += ', з них {0}, коли процесор мав 70+ °C' -f (& $sdur $sn.fan0Hot) } }
-            $L.Add(('Вентилятор: від {0} до {1} об/хв, у середньому {2}{3}.' -f (F $sn.fanMin), (F $sn.fanMax), (F ($sn.fanSum / $sn.fanN)), $still))
-        } else { $L.Add('Вентилятор: обертів не видно (це не ThinkPad або контролер не відповів).') }
+            $L.Add(('Вентилятор: від {0} до {1} об/хв, у середньому {2}{3}.{4}' -f (F $sn.fanMin), (F $sn.fanMax), (F ($sn.fanSum / $sn.fanN)), $still, $(if ($null -ne $sn.fan2Max) { ' Другий вентилятор (зазвичай відеокарти): від {0} до {1} об/хв.' -f (F $sn.fan2Min), (F $sn.fan2Max) } else { '' })))
+        } else {
+            $ss = Get-SensorsState
+            $L.Add($(if ($ss -and $ss.fanSilent) { 'Вентилятор: лічильник обертів у ноутбуці є, але він весь час показує 0. Або ця модель обертів не повідомляє, або вентилятор справді не крутиться. Перевірте на слух, коли ноутбук гарячий.' }
+                    elseif ($ss -and -not $ss.thinkPad -and $Laptop.Key) { 'Вентилятор: обертів не видно, ця модель {0} їх програмам не віддає. Що саме вона відповіла, записано в sensors-inventory.txt.' -f $Laptop.Brand }
+                    else { 'Вентилятор: обертів не видно (ноутбук їх не віддає або контролер не відповів).' }))
+        }
         if ($null -ne $sn.coreMax) { $L.Add(('Найгарячіше ядро: до {0} °C ({1}). Різницю між ядрами під повним навантаженням показує тест охолодження.' -f (F $sn.coreMax), $sn.coreMaxAt.Substring(11, 5))) }
-        if ($ecRegMax.Count) { $L.Add('Датчики контролера ThinkPad (EC), найвищі за період: ' + ((@($ecRegMax.Keys | Sort-Object | ForEach-Object { '0x{0} {1} °C' -f $_, (F $ecRegMax[$_]) })) -join ', ') + '. Що який означає, залежить від моделі (див. README.md).') }
+        # ThinkPad: sensors by their EC address ("78"); other brands: by the name the maker's interface gives
+        $ecHex = @($ecRegMax.Keys | Where-Object { $_ -match '^[0-9A-F]{2}$' } | Sort-Object); $ecNamed = @($ecRegMax.Keys | Where-Object { $_ -notmatch '^[0-9A-F]{2}$' } | Sort-Object)
+        if ($ecNamed.Count) { $L.Add(('Датчики самого ноутбука ({0}), найвищі за період: ' -f $(if ($Laptop.Brand) { $Laptop.Brand } else { 'прошивка' })) + ((@($ecNamed | ForEach-Object { '{0} {1} °C' -f $_, (F $ecRegMax[$_]) })) -join ', ') + '.') }
+        if ($ecHex.Count) { $L.Add('Датчики контролера ThinkPad (EC), найвищі за період: ' + ((@($ecHex | ForEach-Object { '0x{0} {1} °C' -f $_, (F $ecRegMax[$_]) })) -join ', ') + '. Що який означає, залежить від моделі (див. README.md).') }
         elseif ($null -ne $sn.ecMax) { $L.Add(('Датчик контролера плати (EC): до {0} °C.' -f (F $sn.ecMax))) }
         if ($limMax.Count) { $L.Add('Ліміти процесора, найбільші значення: ' + ((@($limMax.Keys | ForEach-Object { '{0} {1}' -f $_, (F $limMax[$_] '0.#') })) -join ', ') + '.') }
         $L.Add(('Записів датчиків: {0}, разом {1}.' -f $sens.Count, (Format-Dur ($sens.Count * $sIv))))
@@ -1521,6 +1548,12 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
         $L.Add('')
         $L.Add('ПРИСТРОЇ З ПОМИЛКАМИ (диспетчер пристроїв)')
         foreach ($x in $devSec.Lines) { $L.Add('  ' + $x) }
+    }
+    $lap = Get-LaptopLines $LaptopId $CpuName (Get-WindowsKind)
+    if (@($lap).Count) {
+        $L.Add('')
+        $L.Add(('КОРИСНЕ ДЛЯ ЦЬОГО НОУТБУКА ({0})' -f $ModelText))
+        foreach ($x in $lap) { $L.Add($x) }
     }
     if ($wheaG.Count) {
         $L.Add('')
@@ -1635,7 +1668,7 @@ function New-Report([datetime]$From, [datetime]$To, [string]$Reason) {
     # counters Windows did not give: their data is not in this report (no zeros put in its place)
     if ($Missing.Count) { $L.Add(('Недоступні лічильники Windows, їхніх даних у звіті немає: {0}.' -f (@($Missing | ForEach-Object { $CAll[$_] }) -join ', '))) }
     foreach ($ev in @($CounterLog | Where-Object { $_.Back -and $_.T -ge $From -and $_.T -lt $To })) { $L.Add(('Лічильники знову працюють з {0}: {1}.' -f $ev.T.ToString('dd.MM HH:mm', $Inv), (@($ev.Keys | ForEach-Object { $CAll[$_] }) -join ', '))) }
-    $L.Add(('Монітор: інтервал {0} с, звіт {1}. Сирі дані в архіві: samples (показники), procs (процеси), episodes (зависання, сон), disk (стан SSD щогодини){2}.' -f $Interval, $(switch ($Reason) { 'manual' { 'на запит' } 'test' { 'тестовий' } default { 'щоденний' } }), ($(if ($sens.Count) { ', sensors (датчики LibreHardwareMonitor) і sensors-inventory (усі датчики, які він бачить)' } else { '' }) + $(if ($oneoff.Count) { ', oneoff (етапи разової перевірки)' } else { '' }) + $(if (Test-Path -LiteralPath $DataReadme) { '; що означає кожен файл і стовпець, пояснює README.md' } else { '' }))))
+    $L.Add(('Монітор: інтервал {0} с, звіт {1}. Сирі дані в архіві: samples (показники), procs (процеси), episodes (зависання, сон), disk (стан дисків щогодини){2}.' -f $Interval, $(switch ($Reason) { 'manual' { 'на запит' } 'test' { 'тестовий' } default { 'щоденний' } }), ($(if ($sens.Count) { ', sensors (датчики LibreHardwareMonitor) і sensors-inventory (усі датчики, які він бачить)' } else { '' }) + $(if ($oneoff.Count) { ', oneoff (етапи разової перевірки)' } else { '' }) + $(if (Test-Path -LiteralPath $DataReadme) { '; що означає кожен файл і стовпець, пояснює README.md' } else { '' }))))
 
     $tagText = if ($tags.Count) { $tags -join ', ' } else { 'без помітних проблем' }
     $subject = 'Ноутбук {0}: {1} – {2}' -f $env:COMPUTERNAME, $To.ToString('dd.MM', $Inv), $tagText
@@ -1751,12 +1784,24 @@ function Write-WatchEpisode([string]$Line) {
 }
 
 # ------------------------------------------------------------------ urgent letters
-# Sent at once, not with the daily report: an unexpected shutdown found after the start, the CPU at 95+ °C for over
+# Sent at once, not with the daily report: an unexpected shutdown found after the start, the CPU at its limit for over
 # a minute, the fan standing still with the CPU over 80 °C for over a minute, a full freeze of the system; and for the
 # disk: a program writing 2+ GB/h or a disk taking 50+ GB/h for 30 min, new SSD media errors, SSD wear past 80/90/100%,
 # an SSD critical warning, under 5 GB free on the system drive. At most one letter of a kind in 6 hours and 4 a day;
 # none about heat, freezes or writes while the one-off check or the cooling test runs.
-$HotC = if ($CpuName -match 'Intel') { 100 } else { 95 }   # where the CPU throttles itself: Intel at 100 °C, Ryzen 4000 at about 95 °C
+# What the elevated sensor logger last said about itself (sensors-state.json); $null when it is not set up.
+function Get-SensorsState {
+    $p = Join-Path $BaseDir 'sensors-state.json'
+    try { if (Test-Path -LiteralPath $p) { return [IO.File]::ReadAllText($p) | ConvertFrom-Json } } catch { }
+    $null
+}
+# $MaxC: where this CPU slows itself down; $HotC: overheating; $WarmC: long at it is worth a note (Get-CpuLimits).
+function Update-CpuLimits {
+    $ss = Get-SensorsState
+    $x = Get-CpuLimits $CpuName $(if ($ss) { $ss.tjMax } else { $null })
+    $script:MaxC = $x.Max; $script:HotC = $x.Hot; $script:WarmC = $x.Warm
+}
+Update-CpuLimits
 $PendingFreeze = New-Object Collections.Generic.List[object]
 $SensTail = @{ Path = ''; Pos = 0L; Idx = $null; Rows = New-Object Collections.Generic.List[object] }
 $OneOffActivePath = Join-Path $DataDir 'oneoff-active.csv'
@@ -1999,7 +2044,7 @@ function Get-IdleText {
     if ($s -ge 300) { 'Ноутбуком зараз не користуються вже {0}.' -f (Format-Dur $s) } else { 'Ноутбуком зараз користуються.' }
 }
 function Get-SsdStateText {
-    $t = @($SsdHealth.Values | Where-Object { $null -ne $_.H.WrittenGB } | ForEach-Object { $h = $_.H; 'SSD {0}: за весь час записано {1} ТБ, знос {2}%.' -f $h.Model, (F ($h.WrittenGB / 1000) '0.0#'), (F $h.WearPct) })
+    $t = @($SsdHealth.Values | Where-Object { $null -ne $_.H.WrittenGB } | ForEach-Object { $h = $_.H; '{0} {1}: за весь час записано {2} ТБ{3}.' -f $(if ($h.Media -eq 'HDD') { 'Жорсткий диск' } else { 'SSD' }), $h.Model, (F ($h.WrittenGB / 1000) '0.0#'), $(if ($null -ne $h.WearPct) { ', знос {0}%' -f (F $h.WearPct) } else { '' }) })
     $t
 }
 
@@ -2032,7 +2077,7 @@ function Send-WriteAlerts($HitP, $HitD, $Procs) {
 # ---- SSD health once an hour into disk-<date>.csv (smartctl, as DiskWatch): lifetime writes and reads, wear, spare,
 # media errors, critical warning, unsafe shutdowns, power-on hours, temperature. A letter when media errors grow,
 # wear passes 80, 90 or 100%, or the drive raises a critical warning: once per change (held back = tried next hour).
-$DiskCols = 'Time', 'Model', 'Serial', 'WrittenGB', 'ReadGB', 'WearPct', 'SparePct', 'MediaErrors', 'CriticalWarning', 'UnsafeShutdowns', 'PowerOnHours', 'TempC', 'Bus', 'Dev'
+$DiskCols = 'Time', 'Model', 'Serial', 'WrittenGB', 'ReadGB', 'WearPct', 'SparePct', 'MediaErrors', 'CriticalWarning', 'UnsafeShutdowns', 'PowerOnHours', 'TempC', 'Bus', 'Dev', 'Media'
 function Save-DiskHealth {
     if (-not @($SsdAll).Count) { return }
     $now = Get-Date
@@ -2044,7 +2089,7 @@ function Save-DiskHealth {
         if (-not $x -or ($now - $x.At).TotalMinutes -gt 5) { continue }
         $h = $x.H
         $list.Add($h)
-        $rows.Add(@((Format-Time $now), $h.Model, $h.Serial, $h.WrittenGB, $h.ReadGB, $h.WearPct, $h.SparePct, $h.MediaErrors, $h.CriticalWarning, $h.UnsafeShutdowns, $h.PowerOnHours, $h.TempC, $h.Bus, $h.Dev))
+        $rows.Add(@((Format-Time $now), $h.Model, $h.Serial, $h.WrittenGB, $h.ReadGB, $h.WearPct, $h.SparePct, $h.MediaErrors, $h.CriticalWarning, $h.UnsafeShutdowns, $h.PowerOnHours, $h.TempC, $h.Bus, $h.Dev, $h.Media))
     }
     Add-DataLines 'disk' $DiskCols $now $rows
     $State.lastDiskLog = Format-Time $now
@@ -2061,12 +2106,21 @@ function Test-SsdAlerts($H) {
     }
     # $true: done with this change (letter sent, or letters are off); $false: held back, try again next hour
     $tell = { param($Kind, $What, $Lines) if ($Cfg.alerts -eq $false) { return $true }; if (-not (Test-AlertAllowed $Kind)) { return $false }; [bool](Send-Alert $Kind $What $Lines (Get-Date)) }
-    $name = 'SSD {0}' -f $H.Model
-    $stateLines = @('', ('Стан диска зараз: записано за весь час {0} ТБ, знос {1}%, резервних блоків {2}%, помилок носія {3}, {4} °C.' -f (F ($H.WrittenGB / 1000) '0.0#'), (F $H.WearPct), (F $H.SparePct), (F $H.MediaErrors), (F $H.TempC)))
-    $copy = 'Варто якнайшвидше скопіювати важливі файли (документи, фото) на інший диск чи в хмару і показати ноутбук майстру: такий SSD міняють.'
+    $isHdd = [string]$H.Media -eq 'HDD'
+    $name = '{0} {1}' -f $(if ($isHdd) { 'Жорсткий диск' } else { 'SSD' }), $H.Model
+    # only what this drive reports: hard disks have no wear, SATA drives no spare blocks
+    $now = @()
+    if ($null -ne $H.WrittenGB) { $now += 'записано за весь час {0} ТБ' -f (F ($H.WrittenGB / 1000) '0.0#') }
+    if ($null -ne $H.WearPct) { $now += 'знос {0}%' -f (F $H.WearPct) }
+    if ($null -ne $H.SparePct) { $now += 'резервних блоків {0}%' -f (F $H.SparePct) }
+    if ($null -ne $H.MediaErrors) { $now += '{0} {1}' -f $(if ($isHdd) { 'пошкоджених секторів' } else { 'помилок носія' }), (F $H.MediaErrors) }
+    if ($null -ne $H.TempC) { $now += '{0} °C' -f (F $H.TempC) }
+    $stateLines = @('', ('Стан диска зараз: {0}.' -f ($now -join ', ')))
+    $copy = 'Варто якнайшвидше скопіювати важливі файли (документи, фото) на інший диск чи в хмару і показати ноутбук майстру: такий {0} міняють{1}.' -f $(if ($isHdd) { 'диск' } else { 'SSD' }), $(if ($isHdd) { ', найкраще одразу на SSD' } else { '' })
+    $errNew = if ($isHdd) { 'нові пошкоджені сектори' } else { 'нові помилки носія' }
     if ($null -ne $H.MediaErrors -and $null -ne $prev.Media -and $H.MediaErrors -gt [double]$prev.Media) {
-        $lines = @(('{0} повідомив про нові помилки носія: було {1}, тепер {2}. Це дані, які диск не зміг прочитати чи записати.' -f $name, (F $prev.Media), (F $H.MediaErrors)), '', ('Що це означає: диск починає псуватися. ' + $copy)) + $stateLines
-        if (& $tell 'ssd-errors' ('{0}: нові помилки носія' -f $name) $lines) { $prev.Media = $H.MediaErrors }
+        $lines = @(('{0} повідомив про {3}: було {1}, тепер {2}. Це дані, які диск не зміг прочитати чи записати.' -f $name, (F $prev.Media), (F $H.MediaErrors), $errNew), '', ('Що це означає: диск починає псуватися. ' + $copy)) + $stateLines
+        if (& $tell 'ssd-errors' ('{0}: {1}' -f $name, $errNew) $lines) { $prev.Media = $H.MediaErrors }
     } elseif ($null -ne $H.MediaErrors) { $prev.Media = $H.MediaErrors }
     $crossed = @(80, 90, 100 | Where-Object { $null -ne $H.WearPct -and $null -ne $prev.Wear -and [double]$prev.Wear -lt $_ -and $H.WearPct -ge $_ })
     if ($crossed.Count) {
@@ -2429,7 +2483,7 @@ try {
             try { Save-BatteryHealth } catch { Write-Log ('battery: ' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.ScriptLineNumber) }
         }
         if ($el - $LastNet -ge 300) { $LastNet = $el; try { Test-PoolConnections } catch { } }
-        if ($el - $LastCfg -ge 300) { $LastCfg = $el; $Cfg = Read-MonitorConfig $ConfigPath }
+        if ($el - $LastCfg -ge 300) { $LastCfg = $el; $Cfg = Read-MonitorConfig $ConfigPath; Update-CpuLimits }
         if ($UpdOn -and $Cfg.autoUpdate -ne $false -and $el - $LastUpd -ge $UpdEvery -and -not $SelfTest) {
             $LastUpd = $el
             $State.lastUpdateCheck = Format-Time (Get-Date)

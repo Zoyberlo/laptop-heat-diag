@@ -21,7 +21,7 @@ function Get-MonitorDefaults {
         autoUpdate  = $true     # update.ps1: signed releases from GitHub
         updateHours = 6
         programDir  = ''        # the unpacked program folder (run.cmd, ui.ps1): updated together with the monitor
-        alerts      = $true     # urgent letters at once: unexpected shutdown, CPU 95+ °C, fan stopped while hot, full freeze, heavy disk writes, SSD trouble, C: almost full
+        alerts      = $true     # urgent letters at once: unexpected shutdown, CPU at its temperature limit, fan stopped while hot, full freeze, heavy disk writes, SSD trouble, C: almost full
         weeklyTest  = $true     # a 3-minute cooling test once a week while nobody uses the laptop
     }
     $local = Join-Path $MailerDir 'defaults.local.json'
@@ -483,16 +483,19 @@ function Format-DiskErrorGroup($G) {
 # wear, spare blocks, media errors, critical warning, unsafe shutdowns. NVMe: the drive's health log, in data units
 # of 512,000 bytes. SATA: attributes 241/242 when their unit is known, a wear attribute whose normalised value counts
 # down from 100, reallocated + uncorrectable sectors as media errors. $null for anything else (a USB stick).
-function ConvertFrom-SmartJson($O, [string]$Dev = '') {
+# Hard disks (rotation_rate above 0, or $Media 'HDD' from Get-DriveMedia: without admin rights smartctl does not see the
+# rotation rate): no wear; bad sectors = reallocated + reported uncorrectable + the ones waiting for a verdict (197/198).
+function ConvertFrom-SmartJson($O, [string]$Dev = '', [string]$Media = '') {
     if (-not $O) { return $null }
     $r = [ordered]@{ Model = ([string]$O.model_name).Trim(); Serial = ([string]$O.serial_number).Trim(); Bus = ''; WrittenGB = $null; ReadGB = $null
-        WearPct = $null; SparePct = $null; MediaErrors = $null; CriticalWarning = $null; UnsafeShutdowns = $null; PowerOnHours = $null; TempC = $null; Passed = $null; Dev = $Dev }
+        WearPct = $null; SparePct = $null; MediaErrors = $null; CriticalWarning = $null; UnsafeShutdowns = $null; PowerOnHours = $null; TempC = $null; Passed = $null; Dev = $Dev; Media = $Media }
+    if ($null -ne $O.rotation_rate) { $r.Media = if ([double]$O.rotation_rate -gt 0) { 'HDD' } else { 'SSD' } }
     if ($O.power_on_time -and $null -ne $O.power_on_time.hours) { $r.PowerOnHours = [double]$O.power_on_time.hours }
     if ($O.temperature -and $null -ne $O.temperature.current) { $r.TempC = [double]$O.temperature.current }
     if ($O.smart_status -and $null -ne $O.smart_status.passed) { $r.Passed = [bool]$O.smart_status.passed }
     $h = $O.nvme_smart_health_information_log
     if ($h) {
-        $r.Bus = 'NVMe'
+        $r.Bus = 'NVMe'; $r.Media = 'SSD'
         if ($null -ne $h.data_units_written) { $r.WrittenGB = [double]$h.data_units_written * 512000 / 1e9 }
         if ($null -ne $h.data_units_read) { $r.ReadGB = [double]$h.data_units_read * 512000 / 1e9 }
         foreach ($k in @(@('WearPct', 'percentage_used'), @('SparePct', 'available_spare'), @('MediaErrors', 'media_errors'), @('CriticalWarning', 'critical_warning'), @('UnsafeShutdowns', 'unsafe_shutdowns'))) {
@@ -501,6 +504,7 @@ function ConvertFrom-SmartJson($O, [string]$Dev = '') {
         if ($null -eq $r.PowerOnHours -and $null -ne $h.power_on_hours) { $r.PowerOnHours = [double]$h.power_on_hours }
     } elseif ($O.ata_smart_attributes) {
         $r.Bus = 'SATA'
+        $hdd = $r.Media -eq 'HDD'; $wait = $null
         $bs = if ([double]$O.logical_block_size -gt 0) { [double]$O.logical_block_size } else { 512.0 }
         $unit = { param([string]$Name) if ($Name -match 'LBA') { $bs } elseif ($Name -match '32MiB') { 32MB } elseif ($Name -match 'GiB') { 1GB } elseif ($Name -match 'GB') { 1e9 } else { $null } }
         foreach ($a in @($O.ata_smart_attributes.table)) {
@@ -508,11 +512,14 @@ function ConvertFrom-SmartJson($O, [string]$Dev = '') {
             switch ([int]$a.id) {
                 241 { $u = & $unit ([string]$a.name); if ($u) { $r.WrittenGB = $raw * $u / 1e9 } }
                 242 { $u = & $unit ([string]$a.name); if ($u) { $r.ReadGB = $raw * $u / 1e9 } }
+                { $hdd -and $_ -in 197, 198 } { $wait = [math]::Max([double]$wait, $raw); break }
+                { $hdd -and $_ -in 177, 192, 202, 231, 233 } { break }   # other meanings on a hard disk
                 { $_ -in 177, 202, 231, 233 } { if ($null -eq $r.WearPct -and $null -ne $a.value) { $r.WearPct = [double][math]::Max(0, 100 - [int]$a.value) } }
                 { $_ -in 5, 187, 198 } { $r.MediaErrors = [double]$r.MediaErrors + $raw }
                 { $_ -in 174, 192 } { if ($null -eq $r.UnsafeShutdowns) { $r.UnsafeShutdowns = $raw } }
             }
         }
+        if ($null -ne $wait) { $r.MediaErrors = [double]$r.MediaErrors + $wait }
         if ($r.Passed -eq $false) { $r.CriticalWarning = 4.0 }   # the drive's own verdict "failing": as NVMe's "reliability degraded"
         elseif ($null -ne $r.Passed) { $r.CriticalWarning = 0.0 }
     } else { return $null }
@@ -794,3 +801,162 @@ function Get-CoolingAdvice($Tests) {
     $res.Ok = $measured -and -not $res.Actions.Count
     $res
 }
+
+# ------------------------------------------------------------------ shared: which laptop this is, and what fits it
+# Links, the maker's own program, its built-in hardware test, the quiet modes that slow the laptop down, the CPU's
+# temperature limit and the age. Used by the window, the daily report and the one-off check.
+
+# Maker, product and BIOS from the registry: no WMI, no admin rights, a few ms. Lenovo keeps the name in Version and
+# the machine type in Name ("83DG"); the others keep the name in Name.
+function Get-LaptopId {
+    $r = @{ Vendor = ''; Name = ''; Version = ''; Bios = ''; BiosDate = $null }
+    try {
+        $k = Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction Stop
+        $r.Vendor = ([string]$k.SystemManufacturer).Trim(); $r.Name = ([string]$k.SystemProductName).Trim(); $r.Version = ([string]$k.SystemVersion).Trim(); $r.Bios = ([string]$k.BIOSVersion).Trim()
+        $d = [datetime]::MinValue
+        if ([datetime]::TryParseExact([string]$k.BIOSReleaseDate, 'MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) { $r.BiosDate = $d }
+    } catch { }
+    $r
+}
+
+function Get-LaptopKey([string]$Vendor) {   # the same brands as Get-MakerKey in lhm.ps1 (the sensor logger has no mailer.ps1)
+    switch -regex ($Vendor) { 'LENOVO' { return 'lenovo' } '^(HP\b|Hewlett)' { return 'hp' } 'ASUS' { return 'asus' } '^(Acer|Gateway|Packard Bell)' { return 'acer' } }
+    ''
+}
+
+# $Id: Get-LaptopId. Key '' = a brand this program has no advice for (Drivers and the texts are empty then).
+# Sources: the makers' support pages and user guides (Lenovo: F10 diagnostics, Fn+Q modes; HP: Esc then F2, myHP;
+# Asus FAQ 1045651: fan profiles). Keys differ between models, so the texts say "on most models" where that is so.
+function Get-LaptopHelp($Id) {
+    $h = [ordered]@{ Key = (Get-LaptopKey ([string]$Id.Vendor)); Brand = ''; Drivers = ''; Bios = ''; App = ''; AppUrl = ''; Test = ''; Modes = '' }
+    $all = '{0} {1}' -f $Id.Version, $Id.Name
+    switch ($h.Key) {
+        'lenovo' {
+            $h.Brand = 'Lenovo'
+            # the page of this machine type (first four characters, "20UH"); never the serial number
+            $h.Drivers = if ([string]$Id.Name -match '^([0-9]{2}[0-9A-Z]{2})') { 'https://pcsupport.lenovo.com/us/en/products/' + $Matches[1] } else { 'https://pcsupport.lenovo.com/us/en' }
+            if ([string]$Id.Name -match '^20U[HJ]') {
+                $h.Drivers = 'https://pcsupport.lenovo.com/us/en/products/laptops-and-netbooks/thinkpad-t-series-laptops/thinkpad-t14s-type-20uh-20uj/downloads'
+                $h.Bios = $h.Drivers + '/ds544980'
+            }
+            if ($all -match 'ThinkPad') {
+                $h.App = 'Lenovo Commercial Vantage (Microsoft Store)'
+                $h.Test = 'підключіть зарядку, увімкніть ноутбук і одразу натискайте F10: відкриється діагностика Lenovo'
+                $h.Modes = 'режим живлення Windows («Параметри» → «Система» → «Живлення»): «Найкраща енергоефективність» тримає процесор повільним і холодним'
+            } else {
+                $h.App = 'Lenovo Vantage (Microsoft Store)'
+                $h.Test = 'програма Lenovo Vantage, розділ перевірки обладнання'
+                $h.Modes = if ($all -match 'Legion|LOQ|Gaming') { 'Fn+Q перемикає тихий режим (кнопка живлення світить синім), збалансований (білим) і продуктивність (червоним, лише від зарядки). У тихому ноутбук холодніший, але повільніший' }
+                    else { 'Fn+Q перемикає режими роботи; у режимі економії ноутбук холодніший і тихіший, але повільніший' }
+            }
+        }
+        'hp' {
+            $h.Brand = 'HP'
+            $h.Drivers = 'https://support.hp.com/us-en/drivers'
+            $h.App = 'HP Support Assistant'; $h.AppUrl = 'https://support.hp.com/us-en/help/hp-support-assistant'
+            $h.Test = 'увімкніть ноутбук і одразу натискайте Esc приблизно раз на секунду, у меню виберіть F2, далі System Tests → Fast Test (близько 5 хв)'
+            $h.Modes = if ($all -match 'OMEN|Victus') { 'Omen Gaming Hub, режим продуктивності: у тихому чи збалансованому ноутбук холодніший, але повільніший' }
+                else { 'програма myHP (на старіших HP Command Center), тепловий режим: у тихому й прохолодному ноутбук повільніший. Таке налаштування є не на всіх моделях' }
+        }
+        'asus' {
+            $h.Brand = 'Asus'
+            $h.Drivers = 'https://www.asus.com/support/download-center/'
+            $h.App = if ($all -match 'ROG|TUF') { 'MyASUS і Armoury Crate' } else { 'MyASUS' }
+            $h.Test = 'програма MyASUS, розділ діагностики системи'
+            $h.Modes = if ($all -match 'ROG|TUF') { 'Armoury Crate, режим роботи (на багатьох моделях також Fn+F5): у тихому (Silent) ноутбук холодніший, але повільніший' }
+                else { 'MyASUS → налаштування пристрою → профіль вентилятора (на багатьох моделях також Fn+F): Whisper — тихо й повільніше, Performance — вентилятор дме сильніше' }
+        }
+        'acer' {
+            $h.Brand = 'Acer'
+            $h.Drivers = 'https://www.acer.com/us-en/support'
+            $h.App = if ($all -match 'Nitro') { 'Acer Care Center і NitroSense' } elseif ($all -match 'Predator|Helios|Triton') { 'Acer Care Center і PredatorSense' } else { 'Acer Care Center (на новіших AcerSense)' }
+            $h.Test = 'програма Acer Care Center, розділ перевірки: диск, памʼять, батарея'
+            $h.Modes = if ($all -match 'Nitro|Predator|Helios|Triton') { 'NitroSense чи PredatorSense: режим роботи й обертів вентилятора; у тихому ноутбук повільніший' }
+                else { 'AcerSense чи Acer Quick Access, режим вентилятора (на деяких моделях також Fn+F): у тихому ноутбук повільніший' }
+        }
+    }
+    [pscustomobject]$h
+}
+
+# The year this CPU came out; $null when the name says nothing. A laptop is usually sold in the next 1-2 years.
+function Get-CpuYear([string]$Name) {
+    $n = $Name -replace '\((R|TM)\)', ''
+    if ($n -match 'Ultra \d (\d)\d\d') { return @{ '1' = 2023; '2' = 2024; '3' = 2026 }[$Matches[1]] }
+    if ($n -match 'i[3579]-(\d{4,5})') {
+        $d = $Matches[1]
+        $gen = if ($d.Length -eq 5 -or $d[0] -eq '1') { [int]$d.Substring(0, 2) } else { [int]$d.Substring(0, 1) }
+        return @{ 4 = 2013; 5 = 2015; 6 = 2015; 7 = 2016; 8 = 2018; 9 = 2019; 10 = 2019; 11 = 2020; 12 = 2022; 13 = 2023; 14 = 2024 }[$gen]
+    }
+    if ($n -match 'Core [3579] [12]\d\d[UH]') { return 2024 }
+    if ($n -match '\bN(\d{4})\b') { return $(if ($Matches[1] -match '^(4500|4505|5100|5105|6000|6005)$') { 2021 } elseif ($Matches[1] -match '^[45][01]') { 2019 } else { $null }) }
+    if ($n -match '\bN(\d{2,3})\b') { return 2023 }
+    if ($n -match 'Ryzen AI') { return 2024 }
+    if ($n -match 'Ryzen \d (?:PRO )?(\d)\d{3}') { return @{ '2' = 2018; '3' = 2019; '4' = 2020; '5' = 2021; '6' = 2022; '7' = 2023; '8' = 2024; '9' = 2025 }[$Matches[1]] }
+    if ($n -match 'Ryzen \d (?:PRO )?[12]\d\d\b') { return 2025 }
+    if ($n -match 'Athlon.* 3\d{3}') { return 2019 }
+    $null
+}
+
+# Where this CPU slows itself down. $TjMax: the limit the chip reported to the sensor logger (Intel; LibreHardwareMonitor
+# gives "distance to TjMax"). Without it: Intel 100 °C, Core Ultra H 110 °C (Intel's own pages for the 155H and 255H);
+# AMD 95 °C, as laptop firmware holds the Ryzen 2000-7035 whatever the chip allows, and 100 °C for the 7040/8040/7045,
+# 9000 and AI 300 series (AMD). Hot: the program calls it overheating; an Intel at its limit reads 97-100 °C, so 3 °C
+# under it. Warm: 5 °C lower.
+function Get-CpuLimits([string]$CpuName, $TjMax = $null) {
+    $n = $CpuName -replace '\((R|TM)\)', ''
+    if ($n -match 'AMD|Ryzen|Athlon') {
+        $max = if ($n -match 'Ryzen AI|Ryzen \d (?:PRO )?([78]\d4\d|9\d{3})') { 100 } else { 95 }
+        $hot = if ($max -eq 95) { 95 } else { 97 }
+    } else {
+        $max = if ($null -ne $TjMax -and $TjMax -ge 80 -and $TjMax -le 115) { [int]$TjMax } elseif ($n -match 'Ultra \d [12]\d\dH\b') { 110 } else { 100 }
+        $hot = [math]::Min($max - 3, 105)
+    }
+    [pscustomobject]@{ Max = $max; Hot = $hot; Warm = $hot - 5 }
+}
+
+# Windows 10 or 11 for people at home ("" on a server): the build says it, the product name in the registry does not.
+function Get-WindowsKind {
+    try { if ([string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop).InstallationType -ne 'Client') { return '' } } catch { return '' }
+    if ([Environment]::OSVersion.Version.Build -ge 22000) { '11' } else { '10' }
+}
+
+# What fits this laptop, in words: age, BIOS, where the drivers are, the built-in test, the quiet modes, Windows 10.
+# Nothing at all for a virtual machine.
+function Get-LaptopLines($Id, [string]$CpuName, [string]$Windows, [datetime]$Now = (Get-Date)) {
+    if (('{0} {1}' -f $Id.Vendor, $Id.Name) -match 'Virtual|VMware|QEMU|Xen|innotek') { return , @() }
+    $o = New-Object Collections.Generic.List[string]
+    $h = Get-LaptopHelp $Id
+    $yrs = { param([int]$n) if ($n % 10 -eq 1 -and $n % 100 -ne 11) { "$n рік" } elseif ($n % 10 -in 2, 3, 4 -and $n % 100 -notin 12, 13, 14) { "$n роки" } else { "$n років" } }
+    $y = Get-CpuYear $CpuName
+    if ($y) {
+        $age = $Now.Year - $y
+        if ($age -ge 3) {
+            $t = 'Вік: такий процесор випускають з {0} року, тож ноутбуку може бути до {1}.' -f $y, (& $yrs $age)
+            $t += ' Термопаста за 3–4 роки зазвичай висихає, а в радіаторі збирається пил: якщо ноутбук не чистили, почніть із цього.'
+            if ($age -ge 4) { $t += ' Батарея в такому віці теж часто зношена.' }
+            $o.Add($t)
+        }
+    }
+    if ($Id.BiosDate) {
+        $by = [int][math]::Floor(($Now - $Id.BiosDate).TotalDays / 365.25)
+        $o.Add(('BIOS: {0} від {1}.{2}' -f $Id.Bios, $Id.BiosDate.ToString('dd.MM.yyyy', [Globalization.CultureInfo]::InvariantCulture),
+                $(if ($by -ge 2) { ' Йому {0}: перевірте на сайті виробника, чи є новіший. Оновлення BIOS часто поліпшують роботу вентилятора й нагрів. Ставте лише пакет виробника саме для цієї моделі, із зарядкою в розетці.' -f (& $yrs $by) } else { '' })))
+    }
+    if ($h.Key) {
+        $o.Add(('Драйвери й BIOS {0}: {1}{2}' -f $h.Brand, $h.Drivers, $(if ($h.App) { ' або програма {0}{1}.' -f $h.App, $(if ($h.AppUrl) { ' ({0})' -f $h.AppUrl } else { '' }) } else { '' })))
+        $o.Add(('Перевірка заліза від виробника: {0}.' -f $h.Test))
+        $o.Add(('Режими, які сповільнюють ноутбук: {0}.' -f $h.Modes))
+    } elseif ($Id.Vendor) { $o.Add(('Драйвери й BIOS беріть лише з офіційного сайту виробника ({0}).' -f $Id.Vendor)) }
+    if ($Windows -eq '10') { $o.Add('Windows 10: звичайна підтримка закінчилася 14 жовтня 2025 року, тож без додаткової програми ESU виправлень безпеки немає. Чи підходить ноутбук для Windows 11, покаже безкоштовна програма Microsoft «Перевірка справності ПК» (PC Health Check).') }
+    , $o.ToArray()
+}
+
+# SSD or hard disk, for a drive as smartctl names it: /dev/sda is Windows disk 0, /dev/sdb disk 1; other names (Intel
+# RST) are found by the model. $Inventory: Get-DiskInventory. '' when Windows does not say.
+function Get-DriveMedia([string]$Dev, [string]$Model, $Inventory) {
+    $x = $null
+    if ($Dev -match '^/dev/sd([a-z])$') { $num = [int][char]$Matches[1] - [int][char]'a'; $x = @($Inventory | Where-Object { $_.Number -eq $num })[0] }
+    if (-not $x -and $Model) { $x = @($Inventory | Where-Object { $_.Model -and ($_.Model -like "*$Model*" -or $Model -like "*$($_.Model)*") })[0] }
+    if ($x) { [string]$x.Media } else { '' }
+}
+$HddHotC = 60   # hard disks are built for up to 60 °C; an SSD slows itself down at about 70 °C

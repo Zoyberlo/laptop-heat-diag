@@ -338,6 +338,9 @@ if ($SmartExe -and (Test-Path -LiteralPath $SmartExe)) {
             $h = $o.nvme_smart_health_information_log
             $attr = @{}
             foreach ($a in @($o.ata_smart_attributes.table)) { if ($a) { $attr[[int]$a.id] = [double]$a.raw.value } }
+            $media = ''
+            if ($h) { $media = 'SSD' } elseif ($null -ne $o.rotation_rate) { $media = if ([double]$o.rotation_rate -gt 0) { 'HDD' } else { 'SSD' } }
+            elseif ($SharedOk) { $media = Get-DriveMedia ([string]$dev.name) ([string]$o.model_name) (Get-DiskInventory) }
             $used = $o.endurance_used.current_percent
             if ($null -eq $used -and $h) { $used = $h.percentage_used }
             $written = $null
@@ -346,6 +349,7 @@ if ($SmartExe -and (Test-Path -LiteralPath $SmartExe)) {
                 Device          = ('{0} ({1})' -f $dev.name, $dev.type)
                 Model           = $o.model_name
                 Protocol        = $o.device.protocol
+                Media           = $media
                 Passed          = $o.smart_status.passed
                 TempC           = $o.temperature.current
                 TempWarnC       = $o.temperature.op_limit_max
@@ -367,7 +371,7 @@ if ($SmartExe -and (Test-Path -LiteralPath $SmartExe)) {
                 CrcErrors       = $attr[199]
                 Messages        = (@($o.smartctl.messages) | Where-Object { $_ } | ForEach-Object { $_.string }) -join ' | '
             })
-            if ("$($o.device.protocol)" -eq 'NVMe' -or "$($dev.type)" -eq 'ata') { $SmartTempDevs.Add($dev) }
+            if ($media -ne 'HDD' -and ("$($o.device.protocol)" -eq 'NVMe' -or "$($dev.type)" -eq 'ata')) { $SmartTempDevs.Add($dev) }
         }
         if (-not $n) { $Notes.Add('smartctl не зміг відкрити жоден диск' + $(if (-not $IsAdmin) { ' (немає прав адміністратора)' } else { '' })) }
     }
@@ -548,7 +552,7 @@ $BadDevices = @(for ($i = 0; $i -lt $pnpOut.Count; $i++) {
         [pscustomobject]@{ Name = $desc; Instance = ($pnpOut[$i] -replace '^[^:]*:\s*', '').Trim() }
     }
 })
-$ThermalDrivers = @($Drivers | Where-Object { $_.DeviceName -match 'Dynamic Tuning|DPTF|Innovation Platform|Thermal|Platform Framework|Power Management|PMF|Management Engine Interface|PPM Provisioning|MicroPEP|Lenovo.*(Power|Thermal)' })
+$ThermalDrivers = @($Drivers | Where-Object { $_.DeviceName -match 'Dynamic Tuning|DPTF|Innovation Platform|Thermal|Platform Framework|Power Management|PMF|Management Engine Interface|PPM Provisioning|MicroPEP|(Lenovo|HP|Hewlett|ASUS|Acer).*(Power|Thermal|Fan|System Control)|System Control Interface|ATK Package|Quick Access' })
 
 # ------------------------------------------------------------------ 6. event logs
 Step "Журнали подій (останні $EventDays дн.)"
@@ -1049,6 +1053,13 @@ if ($cs.Manufacturer -match 'LENOVO') {
     $LenovoBios = @(Invoke-Safe 'Lenovo_BiosSetting' { Get-CimInstance -Namespace root\wmi -ClassName Lenovo_BiosSetting | ForEach-Object { $_.CurrentSetting } | Where-Object { $_ } })
     if ($LenovoBios.Count) { Save-Text 'lenovo_bios_settings.txt' $LenovoBios }
 }
+# HP business laptops: only the settings about heat, fan and power (the class also lists passwords' state)
+$HpBios = @()
+if ($cs.Manufacturer -match '^(HP|Hewlett)') {
+    $HpBios = @(try { Get-CimInstance -Namespace 'root\HP\InstrumentedBIOS' -ClassName HPBIOS_BIOSSetting -OperationTimeoutSec 20 -ErrorAction Stop |
+                Where-Object { $_.Name -match 'Fan|Thermal|Cool|Turbo|Speed|Performance|Battery Health' -and $_.Name -notmatch 'Password' } | ForEach-Object { '{0} = {1}' -f $_.Name, $(if ($_.CurrentValue) { $_.CurrentValue } else { $_.Value }) } } catch { })
+    if ($HpBios.Count) { Save-Text 'hp_bios_settings.txt' $HpBios }
+}
 
 # ------------------------------------------------------------------ 7. sampler
 # PDH with English counter names (PdhAddEnglishCounter) works on any Windows display
@@ -1095,14 +1106,19 @@ try {
     $NativeOk = $true
     Save-OneOffActive ((Get-Date).AddMinutes($Minutes + $StressMinutes + $CoolMinutes + 30))
 } catch { $Notes.Add('Не вдалося скомпілювати допоміжний код (заміри PDH, час бездіяльності): ' + $_.Exception.Message) }
-# Real CPU temperature and (ThinkPad) fan through LibreHardwareMonitor, only if the PawnIO driver is already
-# installed (the monitor tab installs it). This check never installs drivers itself.
-$Lhm = $null
+# Real CPU temperature and the fan through LibreHardwareMonitor, only if the PawnIO driver is already installed (the
+# monitor tab installs it). This check never installs drivers itself. Without the driver the maker's own interface
+# is still asked: with admin rights many Legion, HP, Asus and Acer laptops give the fan speed and a CPU temperature.
+$Lhm = $null; $LhmFull = $false
 $LhmDir = Join-Path $PSScriptRoot 'tools\lhm'
 if ((Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') -and (Test-Path -LiteralPath (Join-Path $LhmDir 'LibreHardwareMonitorLib.dll')) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'lhm.ps1'))) {
-    try { . (Join-Path $PSScriptRoot 'lhm.ps1'); $Lhm = Initialize-Lhm $LhmDir }
+    try { . (Join-Path $PSScriptRoot 'lhm.ps1'); $Lhm = Initialize-Lhm $LhmDir; $LhmFull = $true }
     catch { $Notes.Add('LibreHardwareMonitor не запустився: ' + $_.Exception.Message) }
 }
+if (-not $Lhm -and $NativeOk -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'lhm.ps1'))) {
+    try { . (Join-Path $PSScriptRoot 'lhm.ps1'); $Lhm = Initialize-MakerOnly } catch { }
+}
+if ($Lhm -and $Lhm.Maker) { try { Save-Text 'laptop_sensors.txt' (Get-LhmInventory $Lhm) } catch { } }
 $GpuKinds = @{ integrated = $false; discrete = $false }
 $GpuList = @()
 if ($NativeOk) {
@@ -1610,6 +1626,7 @@ while ($true) {
         CoreMinC     = if ($lh) { Num $lh.CoreMinC 1 } else { '' }
         CoreAvgC     = if ($lh) { Num $lh.CoreAvgC 1 } else { '' }
         EcTemps      = if ($lh) { [string]$lh.EcTemps } else { '' }
+        Fan2Rpm      = if ($lh -and $null -ne $lh.Fan2Rpm) { [string]$lh.Fan2Rpm } else { '' }
     }
     $row | Export-Csv -Path $SamplesCsv -NoTypeInformation -Encoding UTF8 -Append
     $Rows.Add($row)
@@ -1746,7 +1763,10 @@ $sTz = Get-Stat (Get-Column 'TzMaxC');        $sPas = Get-Stat (Get-Column 'TzPa
 $sMem = Get-Stat (Get-Column 'MemAvailMB');   $sCommit = Get-Stat (Get-Column 'CommitPct'); $sReads = Get-Stat (Get-Column 'PageReadsSec')
 $sDisk = Get-Stat (Get-Column 'DiskBusyPct'); $sLat = Get-Stat (Get-Column 'DiskLatMs')
 $sCpuC = Get-Stat (Get-Column 'CpuC'); $sFan = Get-Stat (Get-Column 'FanRpm')
-$nHot95 = @($Rows | Where-Object { $_.CpuC -ne '' -and $null -ne $_.CpuC -and [double]$_.CpuC -ge 95 }).Count
+$CpuText = ([string]@($cpus)[0].Name).Trim()
+$Lim = if ($SharedOk) { Get-CpuLimits $CpuText $(if ($Lhm) { $Lhm.TjMax } else { $null }) } else { [pscustomobject]@{ Max = 95; Hot = 95; Warm = 90 } }
+$sFan2 = Get-Stat (Get-Column 'Fan2Rpm')
+$nHot95 = @($Rows | Where-Object { $_.CpuC -ne '' -and $null -ne $_.CpuC -and [double]$_.CpuC -ge $Lim.Hot }).Count
 $nFanStopHot = @($Rows | Where-Object { "$($_.FanRpm)" -eq '0' -and "$($_.CpuC)" -ne '' -and [double]$_.CpuC -ge 70 }).Count
 $sGpuI = Get-Stat (Get-Column 'GpuIntPct'); $sGpuD = Get-Stat (Get-Column 'GpuDisPct'); $sGpuDC = Get-Stat (Get-Column 'GpuDisC')
 $sGpu = Get-Stat (Get-Column 'GpuMaxPct');    $sDis = Get-Stat (Get-Column 'DischargeW'); $sRq = Get-Stat (Get-Column 'RunQueue')
@@ -1937,7 +1957,7 @@ if ($StressRows.Count -ge 4) {
         if ($IsT14sAmd) { $pkgText += ' Для порівняння: справний T14s Gen 1 AMD споживає ~25 Вт короткочасно, далі ~18 Вт (огляд Notebookcheck, 4750U).' }
         Info $pkgText
     }
-    if ($tzReal -and $lT -and $lT.Max -ge 95) { Flag ('Стрес-тест: температурна зона досягла {0} °C.' -f (S $lT Max 1)) }
+    if ($tzReal -and $lT -and $lT.Max -ge $Lim.Hot) { Flag ('Стрес-тест: температурна зона досягла {0} °C.' -f (S $lT Max 1)) }
     if ($stallS.Count) { Flag ('Під час стрес-тесту система зависала (разів: {0}; заміри запізнювались понад {1} с): під навантаженням і в нагріві вона зависає.' -f $stallS.Count, $StallLimit) }
     if ($kppS.Count) { Flag ('Під час стрес-тесту прошивка обмежувала частоту процесора (Kernel-Processor-Power 37, разів: {0}).' -f $kppS.Count) }
     if ($StressCfg.Power -eq 'battery') { Info 'Стрес-тест ішов від батареї: обмеження живлення там нижчі, ніж від зарядки, тож частота мало що каже про охолодження. Повторіть його на зарядці.' }
@@ -1991,6 +2011,7 @@ foreach ($s in $Smart) {
     if ($s.UsedPct -ge 80) { Flag ('{0} вичерпав {1}% свого ресурсу запису.' -f $nm, $s.UsedPct) }
     if ($null -ne $s.SparePct -and $null -ne $s.SpareThreshPct -and $s.SparePct -le $s.SpareThreshPct + 10) { Flag ('{0}: резервних блоків {1}% (межа {2}%).' -f $nm, $s.SparePct, $s.SpareThreshPct) }
     if ($s.CritTempMin -gt 0) { Flag ('{0} за весь час провів {1} хв понад КРИТИЧНУ температуру.' -f $nm, $s.CritTempMin) }
+    if ($s.Media -eq 'HDD' -and $s.TempC -ge $HddHotC) { Flag ('{0}: {1} °C. Жорсткі диски розраховані на температуру до {2} °C: від перегріву вони псуються.' -f $nm, $s.TempC, $HddHotC) }
     if ($s.WarnTempMin -ge 10) { Flag ('{0} за весь час провів {1} хв понад робочу межу температури ({2} °C): він перегрівається й сам себе гальмує, а це схоже на зависання.' -f $nm, $s.WarnTempMin, $s.TempWarnC) }
     elseif ($s.WarnTempMin -gt 0) { Info ('{0} за весь час провів {1} хв понад робочу межу температури.' -f $nm, $s.WarnTempMin) }
     if ($s.Reallocated -gt 0 -or $s.Pending -gt 0 -or $s.Uncorrectable -gt 0) { Flag ('{0}: перепризначених секторів {1}, нестабільних {2}, невиправних {3}.' -f $nm, $s.Reallocated, $s.Pending, $s.Uncorrectable) }
@@ -2016,8 +2037,8 @@ if ($nLowClk) { Flag ('Частота процесора під навантаж
 if ($nLimited) { Flag ('Windows повідомляла про обмеження продуктивності процесора (<100%) у {0} замірах (мінімум {1}%). Див. LimitFlags у samples.csv.' -f $nLimited, (S $sLim Min)) }
 if ($nPassive) { Flag ('Пасивне охолодження ACPI гальмувало процесор (обмеження зони <100%) у {0} замірах (мінімум {1}%).' -f $nPassive, (S $sPas Min)) }
 if ($nReason) { Flag ('Температурна зона повідомляла причини тротлінгу в {0} замірах.' -f $nReason) }
-if ($sTz -and $sTz.Max -ge 90) { Flag ('Температурна зона досягла {0} °C.' -f (S $sTz Max 1)) }
-elseif ($sTz -and $sTz.Max -ge 80) { Info ('Температурна зона досягла {0} °C.' -f (S $sTz Max 1)) }
+if ($sTz -and $sTz.Max -ge $Lim.Warm) { Flag ('Температурна зона досягла {0} °C.' -f (S $sTz Max 1)) }
+elseif ($sTz -and $sTz.Max -ge $Lim.Warm - 10) { Info ('Температурна зона досягла {0} °C.' -f (S $sTz Max 1)) }
 if ($sTz -and ($sTz.Max - $sTz.Min) -lt 1 -and $sTz.Max -lt 50) { if (-not $sCpuC) { Info ('Температурна зона ACPI весь час показує {0} °C: найімовірніше, це не справжній датчик процесора. Судіть за частотою, потужністю й подіями або встановіть датчики (вкладка «Фоновий моніторинг»), щоб бачити справжню температуру.' -f (S $sTz Max 1)) } }
 if (-not $sTz) { Info 'Температурних зон ACPI на цьому ноутбуці немає.' }
 if ($sCpu -and $sCpu.Avg -ge 25) { Flag ('Середнє навантаження процесора {0}%: щось постійно його вантажить, див. головні процеси.' -f (S $sCpu Avg)) }
@@ -2026,7 +2047,8 @@ if ($sDpc -and $sInt -and (($sDpc.Avg + $sInt.Avg) -ge 3 -or $sDpc.Max -ge 10 -o
 if ($nDiskSat -ge [math]::Max(3, $N * 0.1)) { Flag ('Диск був зайнятий на 90%+ у {0} з {1} замірів.' -f $nDiskSat, $N) }
 if ($sLat -and $sLat.Avg -ge 20) { Flag ('Середня затримка диска {0} мс (максимум {1} мс): повільний або несправний диск.' -f (S $sLat Avg 1), (S $sLat Max 0)) }
 $hdd = @($Disks | Where-Object { "$($_.MediaType)" -eq 'HDD' })
-if ($hdd.Count) { Flag ('Є механічний жорсткий диск: {0}. На ноутбуці сам HDD уже пояснює зависання.' -f (($hdd | ForEach-Object { $_.FriendlyName }) -join ', ')) }
+$hddNames = @(if ($hdd.Count) { $hdd | ForEach-Object { [string]$_.FriendlyName } } else { $Smart | Where-Object { $_.Media -eq 'HDD' } | ForEach-Object { [string]$_.Model } })
+if ($hddNames.Count) { Flag ('Є механічний жорсткий диск: {0}. Якщо на ньому стоїть Windows, сам HDD уже пояснює зависання й довге вмикання; заміна на SSD прискорить ноутбук найпомітніше.' -f ($hddNames -join ', ')) }
 foreach ($d in $Disks) { if ($d.HealthStatus -and "$($d.HealthStatus)" -ne 'Healthy') { Flag ('Стан диска {0}: {1}' -f $d.FriendlyName, $d.HealthStatus) } }
 foreach ($r in $DiskRel) {
     if ($r.Wear -ge 80) { Flag ('Диск {0} зношений на {1}%.' -f $r.DeviceId, $r.Wear) }
@@ -2048,7 +2070,7 @@ if ($sGpu -and $sGpu.Avg -ge 30) { Info ('Відеоядро зайняте: у 
 if ($sGpuI -and $sGpuI.Avg -ge 30) { Info ('Вбудоване відеоядро зайняте: у середньому {0}%, максимум {1}% (воно ділить із процесором кристал, живлення й тепло).' -f (S $sGpuI Avg), (S $sGpuI Max)) }
 if ($sGpuD -and $sGpuD.Avg -ge 10) { Info ('Дискретне відеоядро працювало: у середньому {0}%, максимум {1}%. Воно додає свого тепла й швидше садить батарею.' -f (S $sGpuD Avg), (S $sGpuD Max)) }
 if ($sGpuDC -and $sGpuDC.Max -ge 87) { Flag ('Дискретне відеоядро нагрілося до {0} °C.' -f (S $sGpuDC Max)) }
-if ($sCpuC -and $sCpuC.Max -ge 95) { Flag ('Температура процесора (датчик) доходила до {0} °C, 95 °C і вище в {1} замірах: процесор на тепловій межі (мобільні Ryzen 4000 скидають частоту біля 95 °C).' -f (S $sCpuC Max 1), $nHot95) }
+if ($sCpuC -and $sCpuC.Max -ge $Lim.Hot) { Flag ('Температура процесора (датчик) доходила до {0} °C, {2} °C і вище в {1} замірах: процесор на тепловій межі (біля {3} °C він сам скидає частоту).' -f (S $sCpuC Max 1), $nHot95, $Lim.Hot, $Lim.Max) }
 if ($nFanStopHot -ge 2) { Flag ('Вентилятор показував 0 об/хв, коли процесор мав 70 °C і більше (замірів: {0}): вентилятор, можливо, не працює або заклинив.' -f $nFanStopHot) }
 if ($sDis -and $sDis.Avg -ge 20) { Flag ('Велике споживання від батареї: у середньому {0} Вт.' -f (S $sDis Avg 1)) }
 
@@ -2135,6 +2157,11 @@ if (@($LenovoBios).Count) {
     foreach ($x in @($LenovoBios | Where-Object { $_ -match 'Thermal|Power|Perform|Fan|Cool|Speed|Turbo|Boost' })) { $L.Add($x) }
     $L.Add('')
 }
+if ($HpBios.Count) {
+    $L.Add('=== Налаштування BIOS HP щодо живлення й охолодження ===')
+    foreach ($x in $HpBios) { $L.Add($x) }
+    $L.Add('')
+}
 $L.Add('=== Висновки (евристика; [!] = варто уваги, [i] = довідка) ===')
 foreach ($x in $Flags) { $L.Add($x) }
 $L.Add('')
@@ -2148,16 +2175,25 @@ if ($MaintLines.Count) {
     foreach ($x in $MaintLines) { $L.Add($x) }
     $L.Add('')
 }
+if ($SharedOk) {
+    $lap = Get-LaptopLines (Get-LaptopId) $CpuText (Get-WindowsKind)
+    if (@($lap).Count) {
+        $L.Add('=== Корисне для цього ноутбука ===')
+        foreach ($x in $lap) { $L.Add($x) }
+        $L.Add('')
+    }
+}
 $L.Add(('=== Спостереження (звичайна робота, потім простій): замірів: {0}, {1} - {2}, кожні {3} с, режим {4}, живлення: {5} ===' -f $N, (Format-When $SampleStart 'HH:mm:ss'), (Format-When $SampleEnd 'HH:mm:ss'), $Effective, $Mode, $PowerStates))
 $L.Add(('Навантаження     : у середньому {0}%  максимум {1}%  (80%+ у {2} замірах); найзавантаженіше ядро до {3}%; черга в середньому {4}' -f (S $sCpu Avg), (S $sCpu Max), $nBusy, (S $sCore Max), (S $sRq Avg 1)))
 $L.Add(('Частота          : у середньому {0} МГц  мінімум {1}  максимум {2}; від базової в середньому {3}%  мінімум {4}%' -f (S $sFreq Avg), (S $sFreq Min), (S $sFreq Max), (S $sPerf Avg), (S $sPerf Min)))
 $L.Add(('Обмеження        : мінімум {0}% (100 = без обмежень); обмежено в {1} замірах' -f (S $sLim Min), $nLimited))
 $L.Add(('Потужність RAPL  : процесор у середньому {0} Вт  максимум {1} Вт; ядра в середньому {2} Вт; вбудоване відео {3} Вт' -f (S $sPkg Avg 1), (S $sPkg Max 1), (S $sCores Avg 1), (S $sGfx Avg 1)))
 $L.Add(('Темп. зони ACPI  : максимум {0} °C  мінімум {1} °C; пасивне обмеження мінімум {2}% (замірів <100%: {3})' -f (S $sTz Max 1), (S $sTz Min 1), (S $sPas Min), $nPassive))
-if ($sCpuC) { $L.Add(('Датчик процесора : максимум {0} °C  у середньому {1} °C; 95 °C і вище в {2} замірах (LibreHardwareMonitor)' -f (S $sCpuC Max 1), (S $sCpuC Avg 1), $nHot95)) }
-elseif ($Lhm) { $L.Add($(if ($IsAdmin) { 'Датчик процесора : температура не читається (драйвер PawnIO не відповідає?)' } else { 'Датчик процесора : температура не читається: без прав адміністратора драйвер PawnIO недоступний' })) }
+if ($sCpuC) { $L.Add(('Датчик процесора : максимум {0} °C  у середньому {1} °C; {3} °C і вище в {2} замірах ({4})' -f (S $sCpuC Max 1), (S $sCpuC Avg 1), $nHot95, $Lim.Hot, $(if ($LhmFull) { 'LibreHardwareMonitor' } else { 'за даними прошивки ноутбука' }))) }
+elseif ($LhmFull) { $L.Add($(if ($IsAdmin) { 'Датчик процесора : температура не читається (драйвер PawnIO не відповідає?)' } else { 'Датчик процесора : температура не читається: без прав адміністратора драйвер PawnIO недоступний' })) }
 else { $L.Add('Датчик процесора : не використано (драйвер PawnIO не встановлено; його ставить вкладка «Фоновий моніторинг»)') }
-if ($sFan) { $L.Add(('Вентилятор       : мінімум {0} об/хв  у середньому {1}  максимум {2}; стояв при 70+ °C у {3} замірах (контролер ThinkPad)' -f (S $sFan Min), (S $sFan Avg), (S $sFan Max), $nFanStopHot)) }
+if ($sFan) { $L.Add(('Вентилятор       : мінімум {0} об/хв  у середньому {1}  максимум {2}; стояв при 70+ °C у {3} замірах{4}' -f (S $sFan Min), (S $sFan Avg), (S $sFan Max), $nFanStopHot, $(if ($sFan2) { '; другий вентилятор {0}–{1} об/хв' -f (S $sFan2 Min), (S $sFan2 Max) } else { '' }))) }
+elseif ($Lhm -and $Lhm.Maker -and $Lhm.Maker.Silent) { $L.Add('Вентилятор       : лічильник обертів є, але весь час показує 0: або модель їх не повідомляє, або вентилятор справді не крутиться (перевірте на слух)') }
 $L.Add(('DPC/переривання  : у середньому {0}% / {1}%   максимум {2}% / {3}%' -f (S $sDpc Avg 1), (S $sInt Avg 1), (S $sDpc Max 1), (S $sInt Max 1)))
 $L.Add(('Памʼять          : вільно мінімум {0} МБ  у середньому {1} МБ; виділено до {2}%; читань підкачки в середньому {3}/с  максимум {4}/с' -f (S $sMem Min), (S $sMem Avg), (S $sCommit Max), (S $sReads Avg), (S $sReads Max)))
 $L.Add(('Диск             : зайнятий у середньому {0}% (90%+ у {1} замірах); затримка в середньому {2} мс  максимум {3} мс' -f (S $sDisk Avg), $nDiskSat, (S $sLat Avg 1), (S $sLat Max 1)))
@@ -2235,7 +2271,7 @@ foreach ($d in $Disks) {
     $L.Add(('{0} | {1} {2} {3} ГБ | {4}{5}' -f $d.FriendlyName, $d.MediaType, $d.BusType, $d.SizeGB, $d.HealthStatus, $rel))
 }
 foreach ($s in $Smart) {
-    $L.Add(('SMART {0} | {1} | {2} | перевірку SMART пройдено: {3} | температура {4} °C (межа {5}) | ресурс використано {6}% | резерв {7}% | працював {8} год, увімкнень {9}, аварійних вимкнень {10} | помилок носія {11}, записів у журналі помилок {12} | понад робочу межу температури {13} хв, понад критичну {14} хв | записано {15} ТБ{16}' -f $s.Device, $s.Model, $s.Protocol, $(if ($s.Passed -eq $true) { 'так' } elseif ($s.Passed -eq $false) { 'НІ' } else { 'н/д' }), $s.TempC, $s.TempWarnC, $s.UsedPct, $s.SparePct, $s.PowerOnHours, $s.PowerCycles, $s.UnsafeShutdowns, $s.MediaErrors, $s.ErrLogEntries, $s.WarnTempMin, $s.CritTempMin, $s.WrittenTB, $(if ($null -ne $s.Reallocated) { ' | перепризначених {0}, нестабільних {1}, невиправних {2}, CRC {3}' -f $s.Reallocated, $s.Pending, $s.Uncorrectable, $s.CrcErrors } else { '' })))
+    $L.Add(('SMART {0} | {1}{17} | {2} | перевірку SMART пройдено: {3} | температура {4} °C (межа {5}) | ресурс використано {6}% | резерв {7}% | працював {8} год, увімкнень {9}, аварійних вимкнень {10} | помилок носія {11}, записів у журналі помилок {12} | понад робочу межу температури {13} хв, понад критичну {14} хв | записано {15} ТБ{16}' -f $s.Device, $s.Model, $s.Protocol, $(if ($s.Passed -eq $true) { 'так' } elseif ($s.Passed -eq $false) { 'НІ' } else { 'н/д' }), $s.TempC, $s.TempWarnC, $s.UsedPct, $s.SparePct, $s.PowerOnHours, $s.PowerCycles, $s.UnsafeShutdowns, $s.MediaErrors, $s.ErrLogEntries, $s.WarnTempMin, $s.CritTempMin, $s.WrittenTB, $(if ($null -ne $s.Reallocated) { ' | перепризначених {0}, нестабільних {1}, невиправних {2}, CRC {3}' -f $s.Reallocated, $s.Pending, $s.Uncorrectable, $s.CrcErrors } else { '' }), $(if ($s.Media) { ' (' + $s.Media + ')' } else { '' })))
 }
 if ($sSsd) { $L.Add(('Температура SSD під час перевірки: у середньому {0} °C, максимум {1} °C' -f (S $sSsd Avg), (S $sSsd Max))) }
 foreach ($v in $Vols) { $L.Add(('{0}: вільно {1} ГБ з {2} ГБ ({3})' -f $v.DriveLetter, $v.FreeGB, $v.SizeGB, $v.FileSystem)) }

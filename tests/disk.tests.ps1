@@ -45,6 +45,16 @@ try {
     $intel = '{"model_name":"INTEL SSDSC2KW256G8","serial_number":"X","smart_status":{"passed":false},"ata_smart_attributes":{"table":[{"id":241,"name":"Host_Writes_32MiB","value":100,"raw":{"value":100000}}]}}' | ConvertFrom-Json
     $h = ConvertFrom-SmartJson $intel 'x'
     Check 'SATA: 32 MiB units; failing verdict is a critical warning' ([math]::Round($h.WrittenGB, 1) -eq 3355.4 -and $h.CriticalWarning -eq 4) ($h | Out-String)
+    $hddJson = '{"model_name":"TOSHIBA MQ04ABF100","serial_number":"Z9","rotation_rate":5400,"smart_status":{"passed":true},"power_on_time":{"hours":9100},"temperature":{"current":41},' +
+        '"ata_smart_attributes":{"table":[{"id":5,"name":"Reallocated_Sector_Ct","value":100,"raw":{"value":8}},{"id":192,"name":"Power-Off_Retract_Count","value":100,"raw":{"value":310}},' +
+        '{"id":197,"name":"Current_Pending_Sector","value":100,"raw":{"value":3}},{"id":198,"name":"Offline_Uncorrectable","value":100,"raw":{"value":3}},{"id":231,"name":"Other","value":10,"raw":{"value":0}}]}}'
+    $h = ConvertFrom-SmartJson ($hddJson | ConvertFrom-Json) '/dev/sda'
+    Check 'hard disk: told by its rotation rate, no wear, bad sectors counted once' ($h.Media -eq 'HDD' -and $null -eq $h.WearPct -and $h.MediaErrors -eq 11 -and $null -eq $h.UnsafeShutdowns -and $h.TempC -eq 41) ($h | Out-String)
+    $h = ConvertFrom-SmartJson (($hddJson -replace '"rotation_rate":5400,', '') | ConvertFrom-Json) '/dev/sda' 'HDD'
+    Check 'hard disk without admin rights: told by Windows' ($h.Media -eq 'HDD' -and $null -eq $h.WearPct -and $h.MediaErrors -eq 11) ($h | Out-String)
+    Check 'SSDs: marked as SSD or left open' ((ConvertFrom-SmartJson $nvme 'x').Media -eq 'SSD' -and (ConvertFrom-SmartJson $sata 'x').Media -eq '')
+    $disks = @([pscustomobject]@{ Number = 0; Model = 'SAMSUNG MZVLB256'; Media = 'SSD' }, [pscustomobject]@{ Number = 1; Model = 'TOSHIBA MQ04ABF100'; Media = 'HDD' })
+    Check 'smartctl name to Windows disk' ((Get-DriveMedia '/dev/sda' '' $disks) -eq 'SSD' -and (Get-DriveMedia '/dev/sdb' '' $disks) -eq 'HDD' -and (Get-DriveMedia '/dev/csmi0,1' 'TOSHIBA MQ04ABF100' $disks) -eq 'HDD' -and (Get-DriveMedia '/dev/csmi0,0' 'Unknown' $disks) -eq '')
     Check 'a USB stick without health data: nothing' ($null -eq (ConvertFrom-SmartJson ('{"model_name":"Flash","device":{"type":"scsi"}}' | ConvertFrom-Json) 'y'))
     Check 'warning bits in words' ((Get-SsdWarnText 3) -eq 'резерв вільних блоків нижче порогу, температура поза межами') (Get-SsdWarnText 3)
     $smart = Join-Path $Root 'tools\smartctl.exe'
@@ -102,6 +112,21 @@ try {
     Check 'C: almost full flagged' ($fl -match 'лишалось мало місця: 8,2 ГБ з 175 ГБ \(17\.12 18:40\)' -and $r.Tags -contains 'мало місця') $fl
     Check 'unsafe shutdown without a Windows record: no match claimed' (($r.Lines -join ' ') -match '\(\+1 за період\)') ($r.Lines -join ' | ')
 
+    # a hard disk next to the SSD (the Media column came later: rows without it stay SSDs)
+    $cols = 'Time,Model,Serial,WrittenGB,ReadGB,WearPct,SparePct,MediaErrors,CriticalWarning,UnsafeShutdowns,PowerOnHours,TempC,Bus,Dev,Media'
+    Write-Disk '2026-12-17' @("2026-12-17 16:00:00,${u}20780,25500,5,100,0,0,31,11190,36,NVMe,/dev/sda,SSD", '2026-12-17 16:00:00,TOSHIBA MQ04ABF100,Z9,,,,,8,0,,9100,41,SATA,/dev/sdb,HDD')
+    Write-Disk '2026-12-18' @("2026-12-18 16:00:00,${u}20810,25600,5,100,0,0,32,11206,38,NVMe,/dev/sda,SSD", '2026-12-18 16:00:00,TOSHIBA MQ04ABF100,Z9,,,,,8,0,,9110,44,SATA,/dev/sdb,HDD')
+    $samp[100].SysFreeGB = '106.2'
+    $r = Get-DiskSection $From $To $samp 0
+    $txt = $r.Lines -join "`n"
+    Write-Host ('     ' + ($r.Lines -join "`n     "))
+    Check 'hard disk named, no wear, says what it does not report' ($txt -match 'Жорсткий диск TOSHIBA MQ04ABF100 \(SATA\): скільки записано, цей диск не повідомляє; увімкнений 9110 год' -and $txt -match 'Стан: пошкоджених секторів 8, 44 °C' -and $txt -match 'HDD\) — не SSD') $txt
+    Check 'old bad sectors: a flag, the SSD stays fine' (($r.Flags -join ' ') -match 'Жорсткий диск .*: пошкоджених секторів 8 \(нових за період немає\)' -and ($r.Oks -join ' ') -match 'SSD UMIS .*знос 5%, помилок носія немає' -and -not $r.Tags.Count) (($r.Flags + $r.Tags) -join ' | ')
+    Write-Disk '2026-12-18' @('2026-12-18 16:00:00,TOSHIBA MQ04ABF100,Z9,,,,,20,4,,9110,63,SATA,/dev/sdb,HDD')
+    $r = Get-DiskSection $From $To $samp 0
+    $fl = $r.Flags -join ' | '
+    Check 'hard disk: new bad sectors, failing verdict, heat' ($fl -match 'нові пошкоджені сектори \(8 → 20\)' -and $fl -match 'не пройшов власну перевірку SMART' -and $fl -match 'нагрівався до 63 °C' -and ($r.Tags -join ',') -eq 'помилки диска,диск відмовляє,диск гарячий') ($fl + ' / ' + ($r.Tags -join ','))
+
     # ---- 15-minute write windows
     $sent = New-Object Collections.Generic.List[object]
     function Send-WriteAlerts($HitP, $HitD, $Procs) { $sent.Add(@{ P = $HitP.ToArray(); D = $HitD.ToArray() }) }
@@ -144,6 +169,12 @@ try {
     $State.alertLast['ssd-warning'] = Format-Time (Get-Date).AddHours(-7); Test-SsdAlerts $hd
     Check 'held-back letter goes out later' ($letters.Count -eq 4) ([string]$letters.Count)
     $Cfg.alerts = $false; $hd.MediaErrors = 5; Test-SsdAlerts $hd
+    $hz = [pscustomobject]@{ Model = 'TOSHIBA MQ04ABF100'; Serial = 'Z9'; WrittenGB = $null; WearPct = $null; SparePct = $null; MediaErrors = 8.0; CriticalWarning = 0.0; TempC = 44.0; Media = 'HDD' }
+    $Cfg.alerts = $true; $nl = $letters.Count; $State.alertDayN = 0; $State.alertLast.Remove('ssd-errors')
+    Test-SsdAlerts $hz; $hz.MediaErrors = 20; Test-SsdAlerts $hz
+    Check 'hard disk: a letter in its own words' ($letters.Count -eq $nl + 1 -and $letters[-1] -match 'Жорсткий диск TOSHIBA MQ04ABF100: нові пошкоджені сектори' -and $letters[-1] -match 'пошкоджених секторів 20, 44 °C' -and $letters[-1] -notmatch 'знос|SSD TOSHIBA') ($letters[-1])
+    if ($letters.Count -gt $nl) { $letters.RemoveAt($letters.Count - 1) }
+    $Cfg.alerts = $false
     Check 'letters off: none, but the change is taken' ($letters.Count -eq 4 -and $State.ssd['SS0L'].Media -eq 5) ($letters -join ' || ')
     $Cfg.alerts = $true
 

@@ -47,6 +47,8 @@ trap {
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 $Uk = [Globalization.CultureInfo]::GetCultureInfo('uk-UA')
 
+. (Join-Path $PSScriptRoot 'mailer.ps1')   # shared: settings, mail, which laptop this is
+
 $Engine = Join-Path $PSScriptRoot 'heat-diag.ps1'
 $ReportsDir = Join-Path $PSScriptRoot 'reports'
 $StatusPath = Join-Path $env:TEMP ('heat-diag-status-{0}.json' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -724,7 +726,7 @@ $XamlText = @'
               <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                 <TextBlock Text="Термінові листи" Style="{StaticResource RowTitle}"/>
-                <TextBlock Text="Одразу, не чекаючи щоденного звіту: аварійне вимкнення, процесор 95 °C і вище понад хвилину, вентилятор стоїть при гарячому процесорі, повне зависання системи, програма пише на диск 2+ ГБ на годину (чи сам диск отримує 50+ ГБ) пів години поспіль, нові помилки чи сильний знос SSD, на диску C: менше 5 ГБ. Не частіше разу на 6 год для кожного виду й не більше 4 на день." Style="{StaticResource Hint}"/>
+                <TextBlock Text="Одразу, не чекаючи щоденного звіту: аварійне вимкнення, процесор на межі перегріву понад хвилину, вентилятор стоїть при гарячому процесорі, повне зависання системи, програма пише на диск 2+ ГБ на годину (чи сам диск отримує 50+ ГБ) пів години поспіль, нові помилки диска чи сильний знос SSD, на диску C: менше 5 ГБ. Не частіше разу на 6 год для кожного виду й не більше 4 на день." Style="{StaticResource Hint}"/>
               </StackPanel>
               <ToggleButton x:Name="MonAlerts" Grid.Column="1" Style="{StaticResource Switch}" VerticalAlignment="Center"/>
             </Grid>
@@ -846,9 +848,12 @@ $LinkDefs = [ordered]@{
     'Process Explorer' = 'https://download.sysinternals.com/files/ProcessExplorer.zip'
     'Autoruns'         = 'https://download.sysinternals.com/files/Autoruns.zip'
     'Safety Scanner'   = 'https://learn.microsoft.com/en-us/defender-endpoint/safety-scanner-download'
-    'Драйвери Lenovo'  = 'https://pcsupport.lenovo.com/us/en/products/laptops-and-netbooks/thinkpad-t-series-laptops/thinkpad-t14s-type-20uh-20uj/downloads'
-    'BIOS Lenovo'      = 'https://pcsupport.lenovo.com/us/en/products/laptops-and-netbooks/thinkpad-t-series-laptops/thinkpad-t14s-type-20uh-20uj/downloads/ds544980'
 }
+# the maker's page for this very laptop (Lenovo: by the machine type; HP, Asus, Acer: their search page)
+$Laptop = Get-LaptopHelp (Get-LaptopId)
+if ($Laptop.Drivers) { $LinkDefs[$(if ($Laptop.Bios) { 'Драйвери ' + $Laptop.Brand } else { 'Драйвери й BIOS ' + $Laptop.Brand })] = $Laptop.Drivers }
+if ($Laptop.Bios) { $LinkDefs['BIOS ' + $Laptop.Brand] = $Laptop.Bios }
+if ($Laptop.AppUrl) { $LinkDefs[$Laptop.App] = $Laptop.AppUrl }
 [void]$ui.Links.Inlines.Add((New-Object Windows.Documents.Run 'Ще інструменти:   '))
 $first = $true
 foreach ($k in $LinkDefs.Keys) {
@@ -1045,7 +1050,7 @@ function Update-View($St) {
     $hint = $(if ($sampled) { Get-TempHint $script:TempSeen $script:RunDriver $script:RunElevated } else { $null })
     if ($hint) { $ui.TempHint.Text = $hint.Line; $ui.TempHint.ToolTip = $hint.Full; $ui.T9V.ToolTip = $hint.Full; $ui.TempHint.Visibility = 'Visible' }
     else { $ui.TempHint.Text = ''; $ui.T9V.ToolTip = $null; $ui.TempHint.Visibility = 'Collapsed' }
-    # Fan (ThinkPad): in the "discrete GPU" tile when there is no discrete GPU (T14s AMD), else in a tile of its own.
+    # Fan (where the laptop gives it): in the "discrete GPU" tile when there is no discrete GPU (T14s AMD), else in a tile of its own.
     if ($null -ne $fan) {
         $fanText = $(if ($fan -eq 0) { 'стоїть' } else { '{0} об/хв' -f [math]::Round($fan) })
         if ([string]$lv.hasD -eq 'False' -or $lv.hasD -eq $false) { $ui.T8L.Text = 'Вентилятор'; $ui.T8V.Text = $fanText; $ui.T10B.Visibility = 'Collapsed' }
@@ -1264,7 +1269,6 @@ $timer.Add_Tick({
 })
 
 # ------------------------------------------------------------------ background monitor tab
-. (Join-Path $PSScriptRoot 'mailer.ps1')
 # Not under AppData: a window started from a packaged (MSIX) app would write AppData into a private copy
 # that Task Scheduler never sees. The user profile folder is the same for everyone.
 $MonBase = Join-Path $env:USERPROFILE 'HeatDiagMonitor'
@@ -1508,14 +1512,14 @@ function Start-ChkNet {
 
 function Get-HwState {
     $s = [pscustomobject]@{ Installed = (Test-Path -LiteralPath (Join-Path $HwInstallDir 'sensors.ps1')); TaskRegistered = $false; Logging = $false
-        CpuC = $null; FanRpm = $null; ThinkPad = $false; Error = ''; PawnIo = (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') }
+        CpuC = $null; FanRpm = $null; Fan2Rpm = $null; FanSilent = $false; ThinkPad = $false; Error = ''; PawnIo = (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') }
     try { $sched = New-Object -ComObject Schedule.Service; $sched.Connect(); [void]$sched.GetFolder('\').GetTask($HwTask); $s.TaskRegistered = $true } catch { }
     try {
         if (Test-Path -LiteralPath $HwStatePath) {
             $st = [IO.File]::ReadAllText($HwStatePath) | ConvertFrom-Json
             $t = ConvertFrom-MonTime ([string]$st.lastSample)
             $s.Logging = [bool]($t -and ((Get-Date) - $t).TotalSeconds -lt 60)
-            $s.CpuC = $st.cpuC; $s.FanRpm = $st.fanRpm; $s.ThinkPad = [bool]$st.thinkPad; $s.Error = [string]$st.error
+            $s.CpuC = $st.cpuC; $s.FanRpm = $st.fanRpm; $s.ThinkPad = [bool]$st.thinkPad; $s.Fan2Rpm = $st.fan2Rpm; $s.FanSilent = [bool]$st.fanSilent; $s.Error = [string]$st.error
         }
     } catch { }
     $s
@@ -1529,8 +1533,9 @@ function Update-ChkHw {
         Set-Chk 'Hw' 'off' 'Не встановлено. Без цього звіт бачить лише температуру ACPI, а вона на багатьох ноутбуках несправжня, і не бачить вентилятор. Встановлення поставить безкоштовні LibreHardwareMonitor і драйвер PawnIO (відкритий код) і один раз попросить дозвіл адміністратора.' 'Встановити'
     } elseif ($s.Logging -and $null -ne $s.CpuC) {
         $now = 'процесор зараз {0} °C' -f [math]::Round([double]$s.CpuC)
-        if ($null -ne $s.FanRpm) { $now += $(if ([int]$s.FanRpm -eq 0) { ', вентилятор стоїть (на холодному ThinkPad це нормально)' } else { ', вентилятор {0} об/хв' -f $s.FanRpm }) }
-        elseif (-not $s.ThinkPad) { $now += '; оберти вентилятора програма читає лише на ThinkPad' }
+        if ($null -ne $s.FanRpm) { $now += $(if ([int]$s.FanRpm -eq 0 -and [int]$s.Fan2Rpm -eq 0) { ', вентилятор стоїть (на холодному ноутбуці це нормально)' } elseif ([int]$s.Fan2Rpm -gt 0) { ', вентилятори {0} і {1} об/хв' -f $s.FanRpm, $s.Fan2Rpm } else { ', вентилятор {0} об/хв' -f $s.FanRpm }) }
+        elseif ($s.FanSilent) { $now += '; лічильник вентилятора поки показує 0' }
+        elseif (-not $s.ThinkPad) { $now += '; обертів вентилятора цей ноутбук не віддає' }
         Set-Chk 'Hw' 'ok' ('Працює: {0}. Записує кожні 10 секунд і запускається сам після входу в Windows.' -f $now) 'Прибрати'
     } elseif ($s.Logging) {
         Set-Chk 'Hw' 'warn' ('Працює, але температури процесора немає: ' + $(if ($s.Error) { $s.Error } else { 'датчик не відповів' }) + '.') 'Налаштувати знову'

@@ -26,7 +26,7 @@ $OneOffActivePath = Join-Path $DataDir 'oneoff-active.csv'
 $SelfTestPath = Join-Path $DataDir 'selftest.csv'
 $SensTail = @{ Path = ''; Pos = 0L; Idx = $null; Rows = New-Object Collections.Generic.List[object] }
 $Cfg = @{ alerts = $true; weeklyTest = $true }
-$HotC = 95   # Ryzen; Intel: 100
+$MaxC = 95; $HotC = 95; $WarmC = 90   # Get-CpuLimits for the Ryzen 4650U
 $Bom = New-Object Text.UTF8Encoding $true
 try {
     # ---- rate limit: one letter of a kind in 6 hours, 4 a day, none when switched off

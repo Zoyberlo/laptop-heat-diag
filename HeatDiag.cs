@@ -5,6 +5,33 @@ using System.Threading;
 
 namespace HeatDiag
 {
+    // The Asus ACPI driver (ATKACPI) behind MyASUS and Armoury Crate: asks the state of one device (DSTS), for example
+    // of a fan. This class can only ask, it has no way to set anything.
+    public static class AsusAcpi
+    {
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool DeviceIoControl(IntPtr h, uint code, byte[] input, int inLen, byte[] output, int outLen, out int returned, IntPtr overlapped);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr h);
+
+        // The raw 32-bit answer, or -1 when there is no such driver or it does not answer.
+        public static long Status(uint device)
+        {
+            IntPtr h = CreateFileW(@"\\.\ATKACPI", 0xC0000000, 3, IntPtr.Zero, 3, 0x80, IntPtr.Zero);
+            if (h == new IntPtr(-1)) return -1;
+            try
+            {
+                byte[] q = new byte[16], a = new byte[16];
+                BitConverter.GetBytes(0x53545344u).CopyTo(q, 0);   // DSTS
+                BitConverter.GetBytes(8u).CopyTo(q, 4);            // bytes of arguments
+                BitConverter.GetBytes(device).CopyTo(q, 8);
+                int n;
+                if (!DeviceIoControl(h, 0x0022240C, q, q.Length, a, a.Length, out n, IntPtr.Zero)) return -1;
+                return BitConverter.ToUInt32(a, 0);
+            }
+            finally { CloseHandle(h); }
+        }
+    }
+
     public class Series
     {
         public string[] Names = new string[0];

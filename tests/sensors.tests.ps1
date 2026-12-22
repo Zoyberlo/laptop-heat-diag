@@ -46,11 +46,11 @@ try {
     $old = "Time,CpuC,PkgW,CpuMHz,FanRpm,EcC,Limits`r`n2026-12-20 10:00:00,70,12,3000,4000,45,`r`n"
     [IO.File]::WriteAllText($day, $old, (New-Object Text.UTF8Encoding $true))
     Update-CsvHeader $day ($Cols -join ',')
-    [HeatDiagSafeFile]::Append($day, (($Cols -join ',') + "`r`n"), "2026-12-20 10:00:10,71,12,3000,4000,45,,92,80,85.7,78=45;79=40`r`n", $true)
+    [HeatDiagSafeFile]::Append($day, (($Cols -join ',') + "`r`n"), "2026-12-20 10:00:10,71,12,3000,4000,45,,92,80,85.7,78=45;79=40,3900`r`n", $true)
     $bytes = [IO.File]::ReadAllBytes($day)
     $rows = @(Import-Csv -LiteralPath $day)
     Check 'header upgraded, BOM kept' ($bytes[0] -eq 0xEF -and [IO.File]::ReadAllLines($day)[0].TrimStart([char]0xFEFF) -eq ($Cols -join ',')) ([IO.File]::ReadAllLines($day)[0])
-    Check 'old row kept with empty new columns, new row complete' ($rows.Count -eq 2 -and $rows[0].CpuC -eq '70' -and -not $rows[0].CoreMaxC -and $rows[1].CoreMaxC -eq '92' -and $rows[1].EcTemps -eq '78=45;79=40') ($rows | Out-String)
+    Check 'old row kept with empty new columns, new row complete' ($rows.Count -eq 2 -and $rows[0].CpuC -eq '70' -and -not $rows[0].CoreMaxC -and $rows[1].CoreMaxC -eq '92' -and $rows[1].EcTemps -eq '78=45;79=40' -and $rows[1].Fan2Rpm -eq '3900') ($rows | Out-String)
     $before = [IO.File]::ReadAllText($day)
     $HeaderDone = @{}
     Update-CsvHeader $day ($Cols -join ',')

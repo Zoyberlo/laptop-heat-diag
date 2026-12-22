@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   test:
-    # Windows PowerShell 5.1, the same as on the laptops
-    runs-on: windows-latest
+    # Windows PowerShell 5.1, the same as on the laptops. windows-2022 (build 20348) is the closest to Windows 10.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -44,6 +48,10 @@ jobs:
       - name: Hardware errors, battery, devices
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\hardware.tests.ps1
+
+      - name: Other makes of laptops (fan, links, advice, temperature limits)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\laptops.tests.ps1
 
       - name: Urgent letters end to end (fake sensor file, nothing sent)
         shell: powershell
