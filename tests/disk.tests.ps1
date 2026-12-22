@@ -15,7 +15,7 @@ function Check([string]$Name, [bool]$Ok, [string]$Got = '') {
 
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'monitor.ps1'), [ref]$null, [ref]$null)
 foreach ($n in 'Get-Num', 'F', 'Format-Dur', 'ConvertTo-Time', 'Format-Time', 'ConvertTo-CsvField', 'Import-Period', 'Get-DiskSection',
-    'Add-WriteSample', 'Close-WriteWindow', 'Test-AlertAllowed', 'Test-SsdAlerts', 'Test-SpaceAlert') {
+    'Add-WriteSample', 'Close-WriteWindow', 'Test-AlertAllowed', 'Test-SsdAlerts', 'Test-SpaceAlert', 'Get-SsdTemp') {
     $fd = $ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $n }, $true) | Select-Object -First 1
     if (-not $fd) { throw "monitor.ps1 has no function $n" }
     . ([scriptblock]::Create($fd.Extent.Text))
@@ -55,6 +55,16 @@ try {
     Check 'SSDs: marked as SSD or left open' ((ConvertFrom-SmartJson $nvme 'x').Media -eq 'SSD' -and (ConvertFrom-SmartJson $sata 'x').Media -eq '')
     $disks = @([pscustomobject]@{ Number = 0; Model = 'SAMSUNG MZVLB256'; Media = 'SSD' }, [pscustomobject]@{ Number = 1; Model = 'TOSHIBA MQ04ABF100'; Media = 'HDD' })
     Check 'smartctl name to Windows disk' ((Get-DriveMedia '/dev/sda' '' $disks) -eq 'SSD' -and (Get-DriveMedia '/dev/sdb' '' $disks) -eq 'HDD' -and (Get-DriveMedia '/dev/csmi0,1' 'TOSHIBA MQ04ABF100' $disks) -eq 'HDD' -and (Get-DriveMedia '/dev/csmi0,0' 'Unknown' $disks) -eq '')
+    # the minute reading: a hard disk is asked once and never again (it may be asleep)
+    $asked = New-Object Collections.Generic.List[string]; $SsdHealth = @{}; $SsdPauseUntil = [datetime]::MinValue; $SsdSlowRuns = 0
+    $SsdDevs = @([pscustomobject]@{ name = '/dev/sda' }, [pscustomobject]@{ name = '/dev/sdb' })
+    function Read-SmartDevice($D) {
+        $asked.Add($D.name); $isH = $D.name -eq '/dev/sdb'
+        $SsdHealth[$D.name] = @{ At = Get-Date; H = [pscustomobject]@{ Media = $(if ($isH) { 'HDD' } else { 'SSD' }) } }
+        [pscustomobject]@{ temperature = [pscustomobject]@{ current = $(if ($isH) { 55 } else { 40 }) } }
+    }
+    $t1 = Get-SsdTemp; $t2 = Get-SsdTemp; $t3 = Get-SsdTemp
+    Check 'minute reading: the SSD each time, the hard disk once, its heat not taken for the SSD' (($asked -join ',') -eq '/dev/sda,/dev/sdb,/dev/sda,/dev/sda' -and $t1 -eq 40 -and $t3 -eq 40) (($asked -join ',') + ' ' + $t1 + ' ' + $t3)
     Check 'a USB stick without health data: nothing' ($null -eq (ConvertFrom-SmartJson ('{"model_name":"Flash","device":{"type":"scsi"}}' | ConvertFrom-Json) 'y'))
     Check 'warning bits in words' ((Get-SsdWarnText 3) -eq 'резерв вільних блоків нижче порогу, температура поза межами') (Get-SsdWarnText 3)
     $smart = Join-Path $Root 'tools\smartctl.exe'

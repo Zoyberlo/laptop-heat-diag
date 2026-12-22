@@ -326,8 +326,11 @@ function Get-SsdTemp {
     $max = $null
     $t = [Diagnostics.Stopwatch]::StartNew()
     foreach ($d in $SsdDevs) {
+        # A hard disk is asked once, then only by the hourly disk log: a question every minute would keep it from ever
+        # going to sleep. Its temperature is no SSD temperature either.
+        if ([string]$SsdHealth[[string]$d.name].H.Media -eq 'HDD') { continue }
         $o = Read-SmartDevice $d
-        if ($o -and [string]$SsdHealth[[string]$d.name].H.Media -ne 'HDD') {   # a hard disk's temperature goes only into the hourly disk log
+        if ($o -and [string]$SsdHealth[[string]$d.name].H.Media -ne 'HDD') {
             $c = $o.temperature.current
             if ($null -ne $c -and ($null -eq $max -or $c -gt $max)) { $max = [double]$c }
         }
